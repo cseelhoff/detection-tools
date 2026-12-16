@@ -32,13 +32,10 @@ function Remove-File {
 function Remove-Persistence {
     param (
         [Parameter(Mandatory=$true)]
-        [string]$autoruns_entry,
-        [Parameter(Mandatory=$true)]
-        [string]$autorunsc_path
+        [string]$autoruns_entry
     )
     Process {
-        # Assuming Autorunsc is in the PATH
-        & $autorunsc_path -d $autoruns_entry
+        throw "Generic persistence removal is not supported by the read-only embedded scanner. Use an explicit registry, task, service, or file action for '$autoruns_entry'."
     }
 }
 # Define a function to disable a local user account
@@ -104,7 +101,6 @@ foreach ($creds in $uniquecreds) {
     
 }
 
-$autoRunscPath = '.\autorunsc.exe'
 # Loop through each endpoint in the JSON data
 
 $lasthostname = ""
@@ -119,22 +115,6 @@ foreach ($endpoint in $jsonData.endpoints) {
     }
     $lasthostname = $endpoint.host
 
-    #check if $endpoint.actions contains any actions named remove-persistence
-    $removePersistenceExist = $endpoint.actions | Where-Object { $_.type -eq 'remove-persistence' }
-    $removePersistenceExist = $false
-    if ($removePersistenceExist) {
-        $installResults = Invoke-Command -Session $session -ScriptBlock {
-            $autorunscPath = Join-Path -Path $env:TEMP -ChildPath '\autorunsc.exe'
-            [PSCustomObject]@{
-                AutorunscExists = Test-Path $autorunscPath
-                DownloadPath = $autorunscPath
-            }
-        }
-        if (!$installResults.AutorunscExists) {
-            Copy-Item -Path $autoRunscPath -Destination $installResults.DownloadPath -ToSession $session
-        }
-    }
-
     # Perform actions based on the JSON data
     foreach ($action in $endpoint.actions) {
         switch ($action.type) {
@@ -148,7 +128,7 @@ foreach ($endpoint in $jsonData.endpoints) {
             }
             'remove-persistence' {
                 Write-Host "Removing persistence entry $($action.target) on $($endpoint.host)"
-                Invoke-Command -Session $session -ScriptBlock ${function:Remove-Persistence} -ArgumentList $action.target $installResults.DownloadPath
+                Invoke-Command -Session $session -ScriptBlock ${function:Remove-Persistence} -ArgumentList $action.target
             }
             'disable-localuser' {
                 Write-Host "Disabling local user $($action.target) on $($endpoint.host)"

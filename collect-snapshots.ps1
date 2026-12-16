@@ -14,30 +14,21 @@ foreach ($entry in $windowsHosts) {
 }
 $targetHosts = @($windowsHosts | Select-Object -ExpandProperty HostName)
 
-# Ensure autorunsc.exe is present locally; attempt download if missing
-if (-not (Test-Path '.\autorunsc.exe')) {
-    Write-Host "autorunsc.exe not found locally. Attempting to download from Sysinternals..." -ForegroundColor Yellow
-    try {
-        $zipPath = Join-Path $env:TEMP 'autoruns.zip'
-        $extractPath = Join-Path $env:TEMP 'autoruns_extract'
-        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-        Invoke-WebRequest -Uri 'https://download.sysinternals.com/files/Autoruns.zip' -OutFile $zipPath -UseBasicParsing -ErrorAction Stop
-        Expand-Archive -Path $zipPath -DestinationPath $extractPath -Force
-        Copy-Item -Path (Join-Path $extractPath 'autorunsc.exe') -Destination '.\autorunsc.exe' -Force
-        Remove-Item $zipPath -Force -ErrorAction SilentlyContinue
-        Remove-Item $extractPath -Recurse -Force -ErrorAction SilentlyContinue
-        Write-Host "autorunsc.exe downloaded successfully." -ForegroundColor Green
-    } catch {
-        Write-Error "Failed to download autorunsc.exe: $($_.Exception.Message)"
-        Write-Error "Please manually place autorunsc.exe in the working directory and re-run the script."
-        exit 1
-    }
-}
+# Extract only the self-contained scanner; never execute the standalone collector here.
+$autorunsParseErrors = $null
+$collectorAst = [System.Management.Automation.Language.Parser]::ParseFile(
+    (Join-Path $PSScriptRoot 'windows-collector.ps1'), [ref]$null, [ref]$autorunsParseErrors)
+if ($autorunsParseErrors) { throw "Cannot parse windows-collector.ps1: $autorunsParseErrors" }
+$autorunsDefinition = $collectorAst.Find({
+    param($node)
+    $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Invoke-EmbeddedAutoruns'
+}, $false)
+if (-not $autorunsDefinition) { throw 'Embedded autoruns scanner is missing from windows-collector.ps1.' }
+$autorunsSource = $autorunsDefinition.Extent.Text
 
 $autorunscScriptBlock = {
-    param($targetHost, [pscredential]$creds, [string]$authType)
+    param($targetHost, [pscredential]$creds, [string]$authType, [string]$autorunsSource)
     write-host "targethost: $targetHost (auth: $authType)"
-    $autoRunscPath = '.\autorunsc.exe'
 
     # Detect if target is the local machine
     $localNames = @('localhost', '127.0.0.1', '::1', '.', $env:COMPUTERNAME, "$env:COMPUTERNAME.$env:USERDNSDOMAIN")
@@ -46,10 +37,6 @@ $autorunscScriptBlock = {
 
     if ($isLocal) {
         write-host "  Running locally (no PSRemoting needed)"
-        $localAutorunsc = Join-Path $env:TEMP 'autorunsc.exe'
-        if (-not (Test-Path $localAutorunsc) -and (Test-Path $autoRunscPath)) {
-            Copy-Item -Path $autoRunscPath -Destination $localAutorunsc -Force
-        }
     } elseif ($authType -in @('ssh-password', 'ssh-key', 'ssh-powershell')) {
         # Use SSH-based PSRemoting (PowerShell 7+) - no WinRM/Kerberos needed
         write-host "  Using PowerShell over SSH"
@@ -88,16 +75,6 @@ $autorunscScriptBlock = {
             Write-Error "Failed to create SSH session to $targetHost`n"
             exit
         }
-        $installResults = Invoke-Command -Session $session -ScriptBlock {
-            $autorunscPath = Join-Path -Path $env:TEMP -ChildPath 'autorunsc.exe'
-            [PSCustomObject]@{
-                AutorunscExists = (Test-Path $autorunscPath)
-                DownloadPath = $autorunscPath
-            }
-        }
-        if (!$installResults.AutorunscExists -and (Test-Path $autoRunscPath)) {
-            Copy-Item -Path $autoRunscPath -Destination $installResults.DownloadPath -ToSession $session
-        }
     } else {
         # WinRM-based PSRemoting (traditional)
         $session = New-PSSession -ComputerName $targetHost -Credential $creds
@@ -105,20 +82,12 @@ $autorunscScriptBlock = {
             Write-Error "Failed to create a session to $targetHost`n"
             exit
         }
-        $installResults = Invoke-Command -Session $session -ScriptBlock {
-            $autorunscPath = Join-Path -Path $env:TEMP -ChildPath '\autorunsc.exe'
-            [PSCustomObject]@{
-                AutorunscExists = (Test-Path $autorunscPath)
-                DownloadPath = $autorunscPath
-            }
-        }
-        if (!$installResults.AutorunscExists) {
-            Copy-Item -Path $autoRunscPath -Destination $installResults.DownloadPath -ToSession $session
-        }
     }
 
     # The collection scriptblock — runs either locally or remotely
     $collectionBlock = {
+        param([string]$autorunsSource)
+        . ([scriptblock]::Create($autorunsSource))
         $systemUUID = Get-WmiObject -Class Win32_ComputerSystemProduct | Select-Object -ExpandProperty UUID
         #write-host 'compinfo'
         $computerInfo = Get-ComputerInfo | Select-Object -Property CsName, CsDNSHostName, CsDomain, CsManufacturer, CsModel, CsPartOfDomain, @{Name='CsPCSystemType'; Expression={$_.CsPCSystemType.ToString()}}, OsName, @{Name='OsType'; Expression={$_.OsType.ToString()}}, OsVersion, OsSystemDrive, OsLastBootUpTime
@@ -495,28 +464,9 @@ $autorunscScriptBlock = {
             } catch {}
         }
 
-        $autorunscPath = Join-Path -Path $env:TEMP -ChildPath '\autorunsc.exe'
-        $pinfo = New-Object System.Diagnostics.ProcessStartInfo
-        $pinfo.FileName = $autorunscPath
-        $pinfo.RedirectStandardError = $true
-        $pinfo.RedirectStandardOutput = $true
-        $pinfo.UseShellExecute = $false
-        $pinfo.Arguments = '-accepteula -a * -ct -s -h -nobanner *'
-        $pinfo.Verb = "runas"
-        $p = New-Object System.Diagnostics.Process
-        $p.StartInfo = $pinfo
-        $autorunsc_stdout = ""
-        try {
-            $p.Start() | Out-Null
-            $stdout = $p.StandardOutput.ReadToEnd()
-            $stderr = $p.StandardError.ReadToEnd()
-            $p.WaitForExit()
-            $autorunsc_stdout = $stdout | ConvertFrom-Csv -Delimiter "`t" | Where-Object { $_.MD5 -ne '' }
-            $autorunsc_stderr = $stderr
-        } catch {
-            $autorunsc_stderr = $_.Exception.Message
-            Write-Error $_
-        }
+        $autoruns = Invoke-EmbeddedAutoruns
+        $autorunsc_stdout = $autoruns.Entries
+        $autorunsc_stderr = $autoruns.Errors
         $usersDirectory = Split-Path $env:USERPROFILE -Parent
         try {
         $extensions = @('.exe', '.bat', '.cmd', '.ps1', '.msi', '.jar', '.py', '.sh')
@@ -1596,9 +1546,9 @@ public class MftScanner
 
     # Dispatch: run locally or remotely
     if ($isLocal) {
-        $snapshotResults = & $collectionBlock
+        $snapshotResults = & $collectionBlock $autorunsSource
     } else {
-        $snapshotResults = Invoke-Command -Session $session -ScriptBlock $collectionBlock
+        $snapshotResults = Invoke-Command -Session $session -ScriptBlock $collectionBlock -ArgumentList $autorunsSource
     }
 
     # Copy the MFT CSV from remote host to local (for local, it's already here)
@@ -1691,7 +1641,7 @@ for ($i = 0; $i -lt $targetHostsCount; $i++) {
     if ($isLocalHost) {
         Write-Host "  Detected localhost -- running collection directly (no PSRemoting)" -ForegroundColor Cyan
         try {
-            $result = & $autorunscScriptBlock $targetHost $hostCred $hostAuthType
+            $result = & $autorunscScriptBlock $targetHost $hostCred $hostAuthType $autorunsSource
             $localResults[$targetHost] = $result
             Write-Host "  localhost collection complete" -ForegroundColor Green
         } catch {
@@ -1738,7 +1688,7 @@ for ($i = 0; $i -lt $targetHostsCount; $i++) {
         $jobs = $jobs | Where-Object { $_.Id -ne $finishedJob.Id }
     }
     # Start a new job with per-host credentials
-    $job = Start-Job -ScriptBlock $autorunscScriptBlock -ArgumentList @($targetHost, $hostCred, $hostAuthType)
+    $job = Start-Job -ScriptBlock $autorunscScriptBlock -ArgumentList @($targetHost, $hostCred, $hostAuthType, $autorunsSource)
     $jobs += $job
     $jobHostMap[$job.Id] = $targetHost
     #$jobs += Start-Job -ScriptBlock $ReadFromFileScriptBlock -ArgumentList @($targetHost)

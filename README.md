@@ -173,7 +173,7 @@ This toolkit automates the full cycle:
 ## Prerequisites
 
 - **PowerShell 5.1+** with PSRemoting enabled on Windows target hosts
-- **Sysinternals Autorunsc.exe** — placed in the working directory (automatically downloaded if missing)
+- **Windows PowerShell 5.1+ or PowerShell 7 on Windows** for the embedded autoruns scanner; no external autoruns executable or download is needed. Administrative access improves protected-file and other-user profile coverage.
 - **Python 3.6+** on Linux targets (no dependencies beyond stdlib)
 - **SSH access** to Linux targets (key-based or password)
 - **PostgreSQL** database server (for storage/analysis)
@@ -330,9 +330,58 @@ The encrypted file is **safe to commit to git** — SOPS only encrypts values, l
 ```powershell
 .\collect-snapshots.ps1
 ```
-Loads inventory → resolves per-host credentials → PSRemotes into each host (up to 10 concurrent) → deploys autorunsc.exe → collects all data → saves `system-info_<hostname>.json`.
+Loads inventory → resolves per-host credentials → PSRemotes into each host (up to 10 concurrent) → sends the embedded scanner → collects all data → saves `system-info_<hostname>.json`.
 
 Hosts without stored credentials are prompted interactively with the option to save for future use.
+
+#### Embedded Windows autoruns
+
+`Invoke-EmbeddedAutoruns` is self-contained in `windows-collector.ps1`, so standalone,
+SSH-uploaded, and minified collectors need no companion module. `collect-snapshots.ps1`
+extracts that same function and passes its source through jobs and PSRemoting.
+The scanner covers all 19 reference categories in system-wide then per-profile passes.
+Loaded user hives are read directly; unloaded profiles are opened with read-only
+`RegLoadAppKey` handles, never mounted globally. Access failures are reported, not
+silently treated as complete all-user coverage.
+
+`Autorunsc` retains the 18 original TSV properties and the original nonempty-MD5
+filter. File timestamps, full-file hashes, Authenticode PE hashes, import hashes,
+version metadata, COM registrations, task actions, shortcuts, hosted service DLLs,
+and package startup manifests are resolved in-process. Embedded signatures use
+Windows trust verification; catalog fallback uses the catalog-aware built-in
+`Get-AuthenticodeSignature`. Ordinal import names for the standard Winsock/OLE
+libraries are resolved from Windows exports without loading executable code.
+`AutorunscErrors` contains objects with `Category`, `Profile`, `Location`, and
+`Message`; consumers of this diagnostics field should not assume a scalar stderr string.
+Database table definitions and snapshot analysis/import consumers are unchanged.
+
+The behavioral starting point is `cseelhoff-ms/autoruns`'s `autorunsc-re/src`
+(`types.hpp`, `enumerators.cpp`, `util.cpp`, `output.cpp`, `main.cpp`).
+The supplied local sources were uncommitted on HEAD
+`2ea7d28f539aa95abeeda897c2860c1bb4ea3e07`; this commit alone does not identify
+their contents. They omit all-other-user scanning, catalog verification, populated
+PE/import hashes, and executable resolution for packaged apps. Those omissions
+are not used as evidence of parity with the real Sysinternals binary.
+
+Run scanner-only validation without the full collector's MFT/security-data collection:
+
+```powershell
+.\test-local-collection.ps1 -AutorunsOnly -OutputFile "$env:TEMP\autoruns-snapshot.json"
+.\test-embedded-autoruns.ps1 -AutorunscPath 'C:\Tools\autorunsc64.exe' -OutputDirectory "$env:TEMP\autoruns-comparison"
+.\minify.ps1 -InputFile .\windows-collector.ps1 -OutputFile "$env:TEMP\windows-collector.min.ps1"
+.\test-embedded-autoruns.ps1 -CollectorPath "$env:TEMP\windows-collector.min.ps1"
+```
+
+The comparison command executes only the explicitly supplied existing binary with
+`-accepteula -a * -ct -s -h -nobanner *`; it does not download one.
+It saves raw stdout/stderr, parsed rows, per-category counts, field-level differences,
+and privilege/coverage summaries. Optional `-ReferencePath` compares the reconstructed
+reference executable separately. Passing the schema/hash/recovery checks is not
+a claim of exact binary parity: inspect the saved differences, including signer
+selection, resource strings, and path casing. The importer is exercised with an
+in-memory command adapter, never a live database. `Time` and `Description` remain
+output properties even though the existing Autorunsc database table omits them.
+Minification preserves statement newlines and string/here-string contents.
 
 **Linux hosts:**
 ```bash
@@ -412,7 +461,7 @@ See `playbook-sample.yml` for a complete example covering all action types.
 | `collect-file` | ✅ | ✅ | Copy file to operator machine |
 | `delete-scheduled-task` | ✅ | — | Remove a scheduled task |
 | `disable-service` | ✅ | ✅ | Disable (and optionally stop) a service |
-| `remove-persistence` | ✅ | — | Remove autorun via autorunsc |
+| `remove-persistence` | Unsupported | — | Fails explicitly; select `registry-delete`, `delete-scheduled-task`, `disable-service`, or a file action instead |
 | `remove-cron` | — | ✅ | Remove a cron entry |
 | `remove-authorized-key` | — | ✅ | Remove an SSH authorized key |
 | `registry-delete` | ✅ | — | Delete registry key or value |

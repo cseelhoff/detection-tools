@@ -11,6 +11,1034 @@
 param(
     [string]$OutputDir = $env:TEMP
 )
+
+function Invoke-EmbeddedAutoruns {
+    [CmdletBinding()]
+    param(
+        [string[]]$Categories = @('Logon','Explorer','Internet Explorer','Scheduled Tasks','Services','Drivers','Codecs','Boot Execute','Image Hijacks','AppInit','Known DLLs','Winlogon','Winsock Providers','Print Monitors','LSA Providers','Network Providers','WMI','Office','Packaged Apps'),
+        [switch]$CurrentUserOnly,
+        [switch]$IncludeUnhashed
+    )
+
+    $ErrorActionPreference = 'Stop'
+    $rows = [System.Collections.Generic.List[object]]::new()
+    $scanErrors = [System.Collections.Generic.List[object]]::new()
+    $cache = @{}
+    $category = 'Initialization'
+    $profile = 'System-wide'
+    $userRoot = $null
+    $classesRoot = $null
+    $profilePath = $env:USERPROFILE
+    $machine = $null
+    $usersRoot = $null
+    $system32 = Join-Path $env:WINDIR 'System32'
+    $syswow64 = Join-Path $env:WINDIR 'Syswow64'
+
+    function Add-ScanError([string]$Location, $Failure) {
+        $scanErrors.Add([pscustomobject]@{
+            Category = $category
+            Profile = $profile
+            Location = $Location
+            Message = [string]$Failure
+        })
+    }
+    # Native helpers cover registry handles/timestamps, trust, resources and PE metadata.
+    try {
+        $serviceAssembly = if ($PSVersionTable.PSEdition -eq 'Desktop') { 'System.ServiceProcess' } else { 'System.ServiceProcess.ServiceController' }
+        Add-Type -AssemblyName $serviceAssembly
+        if (-not ('EmbeddedAutoruns.Native' -as [type])) {
+            Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+using System.Text;
+using System.Linq;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+using Microsoft.Win32;
+using Microsoft.Win32.SafeHandles;
+namespace EmbeddedAutoruns {
+    public static class Native {
+        [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)]
+        struct FileInfo {
+            public uint Size;
+            [MarshalAs(UnmanagedType.LPWStr)] public string Path;
+            public IntPtr Handle, Subject;
+        }
+        [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)]
+        struct TrustData {
+            public uint Size;
+            public IntPtr Policy, Client;
+            public uint UI, Revocation, Choice;
+            public IntPtr File;
+            public uint StateAction;
+            public IntPtr State, URL;
+            public uint Flags, UIContext;
+        }
+        [DllImport("wintrust.dll", ExactSpelling=true)]
+        static extern int WinVerifyTrust(IntPtr window, ref Guid action, ref TrustData data);
+        [DllImport("shlwapi.dll", CharSet=CharSet.Unicode)]
+        static extern int SHLoadIndirectString(string source, StringBuilder output, uint count, IntPtr reserved);
+        public static string ResourceString(string source) {
+            if (String.IsNullOrEmpty(source) || source[0]!='@') return source;
+            var output=new StringBuilder(32768);
+            int status=SHLoadIndirectString(source,output,(uint)output.Capacity,IntPtr.Zero);
+            if(status<0) Marshal.ThrowExceptionForHR(status);
+            return output.ToString();
+        }
+        public static string[] EmbeddedSignature(string path) {
+            X509Certificate2 certificate;
+            // These certificate APIs also work on Windows PowerShell's .NET Framework.
+#pragma warning disable
+            try {
+                using(var signed=X509Certificate.CreateFromSignedFile(path)) certificate=new X509Certificate2(signed);
+            }
+#pragma warning restore
+            catch(CryptographicException ex) {
+                if(ex.HResult==unchecked((int)0x80092009) || ex.HResult==unchecked((int)0x800B0100)) return null;
+                throw;
+            }
+            using(certificate) {
+                var info=new FileInfo { Size=(uint)Marshal.SizeOf(typeof(FileInfo)), Path=path };
+                IntPtr memory=Marshal.AllocHGlobal(Marshal.SizeOf(typeof(FileInfo)));
+                var data=new TrustData { Size=(uint)Marshal.SizeOf(typeof(TrustData)), UI=2,
+                    Choice=1, File=memory, StateAction=1, Flags=0x1000 };
+                var action=new Guid("00AAC56B-CD44-11d0-8CC2-00C04FC295EE");
+                try {
+                    Marshal.StructureToPtr(info,memory,false);
+                    int status=WinVerifyTrust(new IntPtr(-1),ref action,ref data);
+                    return new[]{status==0 ? "(Verified)" : "(Not verified)",
+                        certificate.GetNameInfo(X509NameType.SimpleName,false),
+                        String.Equals(certificate.Subject,certificate.Issuer,StringComparison.OrdinalIgnoreCase) ? "SelfIssued" : ""};
+                } finally {
+                    data.StateAction=2;
+                    WinVerifyTrust(new IntPtr(-1),ref action,ref data);
+                    Marshal.DestroyStructure(memory,typeof(FileInfo));
+                    Marshal.FreeHGlobal(memory);
+                }
+            }
+        }
+        [DllImport("advapi32.dll", CharSet=CharSet.Unicode)]
+        static extern int RegQueryInfoKey(SafeRegistryHandle key, IntPtr cls, IntPtr clsLen,
+            IntPtr reserved, IntPtr subkeys, IntPtr maxSubkey, IntPtr maxClass,
+            IntPtr values, IntPtr maxName, IntPtr maxData, IntPtr security, out long time);
+        [DllImport("advapi32.dll", CharSet=CharSet.Unicode)]
+        static extern int RegLoadAppKey(string file, out SafeRegistryHandle key,
+            int access, int options, int reserved);
+        public static DateTime KeyTime(RegistryKey key) {
+            long time;
+            int error = RegQueryInfoKey(key.Handle, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero,
+                IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero,
+                IntPtr.Zero, IntPtr.Zero, out time);
+            if (error != 0) throw new Win32Exception(error);
+            return DateTime.FromFileTime(time);
+        }
+        public static RegistryKey LoadHive(string file) {
+            SafeRegistryHandle handle;
+            int error = RegLoadAppKey(file, out handle, 0x20019, 0, 0);
+            if (error != 0) { if (handle != null) handle.Dispose(); throw new Win32Exception(error); }
+            try { return RegistryKey.FromHandle(handle, RegistryView.Registry64); }
+            catch { handle.Dispose(); throw; }
+        }
+    }
+    public sealed class PeHashes {
+        public string SHA1 = "", SHA256 = "", Imports = "";
+        static string Hex(byte[] b) { return BitConverter.ToString(b).Replace("-", ""); }
+        static void Check(byte[] b, long offset, long count) {
+            if (offset < 0 || count < 0 || offset > b.LongLength - count)
+                throw new InvalidDataException("PE field extends beyond the file.");
+        }
+        static uint U32(byte[] b, int p) { Check(b,p,4); return BitConverter.ToUInt32(b,p); }
+        static ushort U16(byte[] b, int p) { Check(b,p,2); return BitConverter.ToUInt16(b,p); }
+        static int Offset(uint rva, byte[] b, int section, int count, uint headers) {
+            if (rva < headers) { Check(b,rva,1); return checked((int)rva); }
+            for (int i=0; i<count; i++) {
+                int s=section+i*40;
+                uint va=U32(b,s+12), size=U32(b,s+16);
+                if (rva >= va && (ulong)rva < (ulong)va+size) {
+                    long p=(long)U32(b,s+20)+rva-va; Check(b,p,1); return checked((int)p);
+                }
+            }
+            throw new InvalidDataException("Unmapped PE RVA.");
+        }
+        static string Z(byte[] b, int p) {
+            Check(b,p,1); int end=p;
+            while (end<b.Length && b[end]!=0) end++;
+            if (end==b.Length) throw new InvalidDataException("Unterminated PE string.");
+            return Encoding.ASCII.GetString(b,p,end-p);
+        }
+        static readonly Dictionary<string,Dictionary<uint,string>> ordinals =
+            new Dictionary<string,Dictionary<uint,string>>();
+        static string OrdinalName(string dll, uint ordinal) {
+            if(dll!="ws2_32" && dll!="wsock32" && dll!="oleaut32") return "ord"+ordinal;
+            Dictionary<uint,string> names;
+            if(!ordinals.TryGetValue(dll,out names)) {
+                names=new Dictionary<uint,string>();
+                string path=Path.Combine(Environment.SystemDirectory,dll+".dll");
+                if(File.Exists(path)) {
+                    byte[] b=File.ReadAllBytes(path);
+                    int pe=checked((int)U32(b,60)), opt=pe+24, n=U16(b,pe+6);
+                    int section=opt+U16(b,pe+20), dirs=opt+(U16(b,opt)==0x20b ? 112 : 96);
+                    uint headers=U32(b,opt+60);
+                    int export=Offset(U32(b,dirs),b,section,n,headers);
+                    uint first=U32(b,export+16), count=U32(b,export+24);
+                    int nameTable=Offset(U32(b,export+32),b,section,n,headers);
+                    int ordinalTable=Offset(U32(b,export+36),b,section,n,headers);
+                    for(uint i=0;i<count;i++) {
+                        string name=Z(b,Offset(U32(b,checked(nameTable+(int)i*4)),b,section,n,headers));
+                        names[first+U16(b,checked(ordinalTable+(int)i*2))]=name.ToLowerInvariant();
+                    }
+                }
+                ordinals.Add(dll,names);
+            }
+            string value;
+            return names.TryGetValue(ordinal,out value) ? value : "ord"+ordinal;
+        }
+        public static PeHashes Read(byte[] b) {
+            var result=new PeHashes();
+            if (b.Length<64 || b[0]!=77 || b[1]!=90) return result;
+            int pe=checked((int)U32(b,60));
+            if (U32(b,pe)!=0x4550) return result;
+            int n=U16(b,pe+6), opt=pe+24, optSize=U16(b,pe+20);
+            ushort magic=U16(b,opt);
+            if (magic!=0x10b && magic!=0x20b) return result;
+            int dirs=opt+(magic==0x20b ? 112 : 96), section=opt+optSize;
+            uint headers=U32(b,opt+60), dirCount=U32(b,dirs-4);
+            Check(b,section,(long)n*40); Check(b,0,headers);
+            int checksum=opt+64, security=dirs+32;
+            uint cert=dirCount>4 ? U32(b,security) : 0;
+            uint certSize=dirCount>4 ? U32(b,security+4) : 0;
+            var ranges=new List<Tuple<int,int>>();
+            ranges.Add(Tuple.Create(0,checksum));
+            if (dirCount>4) {
+                ranges.Add(Tuple.Create(checksum+4,security-checksum-4));
+                ranges.Add(Tuple.Create(security+8,checked((int)headers)-security-8));
+            } else ranges.Add(Tuple.Create(checksum+4,checked((int)headers)-checksum-4));
+            long hashed=headers;
+            var sections=new List<Tuple<int,int>>();
+            for(int i=0;i<n;i++) {
+                int s=section+i*40; uint size=U32(b,s+16);
+                if(size>0) sections.Add(Tuple.Create(checked((int)U32(b,s+20)),checked((int)size)));
+            }
+            foreach(var s in sections.OrderBy(s=>s.Item1)) { ranges.Add(s); hashed+=s.Item2; }
+            // Authenticode excludes the certificate table, but includes non-certificate overlay data.
+            if (hashed < b.LongLength) {
+                if(certSize>0) {
+                    Check(b,cert,certSize);
+                    if(cert<hashed) throw new InvalidDataException("Overlapping PE certificate table.");
+                    if(cert>hashed) ranges.Add(Tuple.Create(checked((int)hashed),checked((int)(cert-hashed))));
+                    long tail=(long)cert+certSize;
+                    if(tail<b.LongLength) ranges.Add(Tuple.Create(checked((int)tail),checked((int)(b.LongLength-tail))));
+                } else ranges.Add(Tuple.Create(checked((int)hashed),checked((int)(b.LongLength-hashed))));
+            }
+            using(var sha1=System.Security.Cryptography.SHA1.Create())
+            using(var sha256=System.Security.Cryptography.SHA256.Create()) {
+                foreach(var r in ranges) {
+                    Check(b,r.Item1,r.Item2);
+                    sha1.TransformBlock(b,r.Item1,r.Item2,null,0);
+                    sha256.TransformBlock(b,r.Item1,r.Item2,null,0);
+                }
+                if(certSize==0 && b.Length%8!=0) {
+                    var padding=new byte[8-b.Length%8];
+                    sha1.TransformBlock(padding,0,padding.Length,null,0);
+                    sha256.TransformBlock(padding,0,padding.Length,null,0);
+                }
+                sha1.TransformFinalBlock(new byte[0],0,0); sha256.TransformFinalBlock(new byte[0],0,0);
+                result.SHA1=Hex(sha1.Hash); result.SHA256=Hex(sha256.Hash);
+            }
+            var imports=new List<string>();
+            uint importRva=dirCount>1 ? U32(b,dirs+8) : 0;
+            if(importRva!=0) {
+                int descriptor=Offset(importRva,b,section,n,headers);
+                for(int d=descriptor; ; d=checked(d+20)) {
+                    Check(b,d,20);
+                    uint original=U32(b,d), name=U32(b,d+12), first=U32(b,d+16);
+                    if(original==0 && name==0 && first==0) break;
+                    string dll=Z(b,Offset(name,b,section,n,headers)).ToLowerInvariant();
+                    int dot=dll.LastIndexOf('.');
+                    if(dot>=0 && new[]{".dll",".sys",".ocx"}.Contains(dll.Substring(dot))) dll=dll.Substring(0,dot);
+                    int thunk=Offset(original!=0 ? original : first,b,section,n,headers);
+                    int width=magic==0x20b ? 8 : 4;
+                    for(int t=thunk; ; t=checked(t+width)) {
+                        Check(b,t,width);
+                        ulong value=width==8 ? BitConverter.ToUInt64(b,t) : U32(b,t);
+                        if(value==0) break;
+                        ulong ordinalFlag=width==8 ? 0x8000000000000000UL : 0x80000000UL;
+                        string symbol=(value & ordinalFlag)!=0
+                            ? OrdinalName(dll,(uint)(value & 0xffff))
+                            : Z(b,checked(Offset(checked((uint)value),b,section,n,headers)+2)).ToLowerInvariant();
+                        imports.Add(dll+"."+symbol);
+                    }
+                }
+            }
+            if(imports.Count>0) using(var md5=MD5.Create())
+                result.Imports=Hex(md5.ComputeHash(Encoding.ASCII.GetBytes(String.Join(",",imports))));
+            return result;
+        }
+    }
+}
+'@ -ErrorAction Stop
+        }
+        $machine = [Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine','Registry64')
+        $usersRoot = [Microsoft.Win32.RegistryKey]::OpenBaseKey('Users','Registry64')
+        $userRoot = [Microsoft.Win32.RegistryKey]::OpenBaseKey('CurrentUser','Registry64')
+    } catch {
+        Add-ScanError 'Native initialization' $_.Exception.Message
+        return [pscustomobject]@{ Entries = @(); Errors = $scanErrors.ToArray() }
+    }
+
+    function Open-AutorunKey([string]$Path) {
+        $split = $Path.IndexOf('\')
+        $hive = $Path.Substring(0,$split)
+        $sub = $Path.Substring($split+1)
+        try {
+            switch ($hive) {
+                'HKLM' { return $machine.OpenSubKey($sub) }
+                'HKCU' {
+                    if ($sub.StartsWith('Software\Classes\',[StringComparison]::OrdinalIgnoreCase) -and $classesRoot) {
+                        return $classesRoot.OpenSubKey($sub.Substring(17))
+                    }
+                    if ($userRoot) { return $userRoot.OpenSubKey($sub) }
+                }
+            }
+        } catch { Add-ScanError $Path $_.Exception.Message }
+    }
+    function Get-AutorunValue([string]$Path, [string]$Name = '') {
+        $key = Open-AutorunKey $Path
+        if ($key) {
+            try { return ,$key.GetValue($Name,$null,[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames) }
+            finally { $key.Dispose() }
+        }
+    }
+    function Get-AutorunSubkeys([string]$Path) {
+        $key = Open-AutorunKey $Path
+        if ($key) {
+            try { $key.GetSubKeyNames() }
+            finally { $key.Dispose() }
+        }
+    }
+    function Expand-AutorunEnvironment([string]$Text) {
+        $expanded = $Text
+        if ($profile -ne 'System-wide') {
+            $values = @{
+                USERPROFILE = $profilePath
+                APPDATA = "$profilePath\AppData\Roaming"
+                LOCALAPPDATA = "$profilePath\AppData\Local"
+                HOMEDRIVE = [IO.Path]::GetPathRoot($profilePath).TrimEnd('\')
+                HOMEPATH = $profilePath.Substring([IO.Path]::GetPathRoot($profilePath).Length-1)
+            }
+            foreach ($name in $values.Keys) {
+                $replacement = [string]$values[$name]
+                $expanded = [regex]::Replace($expanded,"%$name%",[System.Text.RegularExpressions.MatchEvaluator]{param($m) $replacement},'IgnoreCase')
+            }
+        }
+        [Environment]::ExpandEnvironmentVariables($expanded)
+    }
+    function Find-AutorunImage([string]$Candidate, [bool]$PreferSystem32, [bool]$Wow) {
+        if (-not $Candidate) { return '' }
+        if ([IO.File]::Exists($Candidate)) { return $Candidate }
+        $exts = @('','.exe','.dll','.sys','.com','.bat','.cmd')
+        $sys = if ($Wow -and [Environment]::Is64BitOperatingSystem) { $syswow64 } else { "$env:WINDIR\system32" }
+        if ($Wow -and $category -eq 'Codecs') { $sys = "$env:WINDIR\SysWOW64" }
+        if ($category -eq 'Boot Execute') { $sys = $system32 }
+        if ($Candidate -notmatch '^[A-Za-z]:') {
+            $dirs = if ($PreferSystem32) { @($sys,"$sys\drivers",$env:WINDIR) } else { @($env:WINDIR,$sys) }
+            foreach ($dir in $dirs) {
+                foreach ($ext in $exts) {
+                    $p = "$dir\$Candidate$ext"
+                    if ([IO.File]::Exists($p)) { return $p }
+                }
+            }
+            foreach ($ext in @('.exe','.dll')) {
+                foreach ($dir in @([Environment]::CurrentDirectory,$system32,$env:WINDIR) + @($env:PATH -split ';')) {
+                    if (-not $dir) { continue }
+                    $p = "$($dir.Trim('"'))\$Candidate"
+                    if (-not [IO.Path]::GetExtension($Candidate)) { $p += $ext }
+                    if ([IO.File]::Exists($p)) { return $p }
+                }
+            }
+        } else {
+            foreach ($ext in $exts | Select-Object -Skip 1) {
+                if ([IO.File]::Exists("$Candidate$ext")) { return "$Candidate$ext" }
+            }
+        }
+        return ''
+    }
+    function Resolve-AutorunResource([string]$Text) {
+        $original = $Text
+        if ($Text -match '^@[^,]+\.inf,.*?;(.*)$') { return $Matches[1] }
+        if ($Text -match '^@(.+),(-\d+)$') {
+            $module = Resolve-AutorunImage $Matches[1]
+            $Text = "@$module,$($Matches[2])"
+        }
+        try { return [EmbeddedAutoruns.Native]::ResourceString((Expand-AutorunEnvironment $Text)) }
+        catch { Add-ScanError $original $_.Exception.Message; return $original }
+    }
+    function Resolve-AutorunImage([string]$Launch, [bool]$PreferSystem32 = $true, [bool]$Wow = $false) {
+        $s = (Expand-AutorunEnvironment $Launch).Trim()
+        if (-not $s) { return '' }
+        if ($s.StartsWith('\??\') -or $s.StartsWith('\\?\')) { $s = $s.Substring(4) }
+        if ($s.StartsWith('\SystemRoot\',[StringComparison]::OrdinalIgnoreCase)) { $s = $env:WINDIR + $s.Substring(11) }
+        elseif ($s.StartsWith('SystemRoot\',[StringComparison]::OrdinalIgnoreCase)) { $s = "$env:WINDIR\" + $s.Substring(11) }
+        if ($s.StartsWith('@')) { $s = $s.Substring(1) }
+        if ($Wow -and [Environment]::Is64BitOperatingSystem) {
+            $s = [regex]::Replace($s,'(?i)' + [regex]::Escape("$env:WINDIR\System32\"),[Text.RegularExpressions.MatchEvaluator]{param($m) "$syswow64\"})
+        }
+        if ($s -match '^"([^"]+)"') {
+            $candidate = $Matches[1]
+            $found = Find-AutorunImage $candidate $PreferSystem32 $Wow
+            if ($found) { return $found }
+            return $candidate
+        }
+        $found = Find-AutorunImage $s $PreferSystem32 $Wow
+        if ($found) { return $found }
+        foreach ($m in [regex]::Matches($s,'[ ,\t]')) {
+            $found = Find-AutorunImage $s.Substring(0,$m.Index).Trim() $PreferSystem32 $Wow
+            if ($found) { return $found }
+        }
+        return ($s -split '[ ,\t]',2)[0]
+    }
+    function Resolve-AutorunClsid([string]$Clsid, [bool]$Wow = $false, [bool]$LaunchPath = $false) {
+        if (-not $Clsid) { return '' }
+        $base = "HKLM\SOFTWARE\Classes\CLSID\$Clsid"
+        foreach ($server in @('InprocServer32','LocalServer32','InprocHandler32')) {
+            $val = Get-AutorunValue "$base\$server"
+            if ($Wow -and ($category -eq 'Internet Explorer' -or -not $val)) {
+                $wowValue = Get-AutorunValue "HKLM\SOFTWARE\Wow6432Node\Classes\CLSID\$Clsid\$server"
+                if ($wowValue) { $val = $wowValue }
+            }
+            if (-not $val) { $val = Get-AutorunValue "HKCU\Software\Classes\CLSID\$Clsid\$server" }
+            if ($val -is [string] -and $val) { return Resolve-AutorunImage $val $true ($Wow -and -not $LaunchPath) }
+        }
+        return ''
+    }
+    function Add-AutorunEntry(
+        [string]$Location, [string]$Name, [string]$Launch, [string]$Image,
+        [bool]$Enabled = $true, [string]$FallbackDescription = ''
+    ) {
+        $row = [ordered]@{
+            Time = ''; 'Entry Location' = $Location; Entry = $Name
+            Enabled = $(if ($Enabled) { 'enabled' } else { 'disabled' })
+            Category = $category; Profile = $profile; Signer = ''
+            Description = $FallbackDescription; Company = ''; 'Image Path' = $Image
+            Version = ''; 'Launch String' = $Launch
+            MD5 = ''; 'SHA-1' = ''; 'PESHA-1' = ''; 'PESHA-256' = ''; 'SHA-256' = ''; IMP = ''
+        }
+        if ($Image) {
+            if (-not $cache.ContainsKey($Image)) {
+                $meta = @{}
+                try {
+                    $file = Get-Item -LiteralPath $Image -Force -ErrorAction Stop
+                    if ($file.PSIsContainer) { throw "Image is a directory: $Image" }
+                    $meta.Time = $file.LastWriteTime.ToString('M/d/yyyy h:mm:ss tt',[Globalization.CultureInfo]::InvariantCulture)
+                    $version = [Diagnostics.FileVersionInfo]::GetVersionInfo($Image)
+                    $meta.Description = [string]$version.FileDescription
+                    $meta.Company = ([string]$version.CompanyName).Trim()
+                    $meta.Version = ''
+                    if ($version.FileVersion) {
+                        $meta.Version = '{0}.{1}.{2}.{3}' -f $version.FileMajorPart,$version.FileMinorPart,$version.FileBuildPart,$version.FilePrivatePart
+                    }
+                    try {
+                        $embedded = [EmbeddedAutoruns.Native]::EmbeddedSignature($Image)
+                        if ($embedded -and $embedded[2] -ne 'SelfIssued') {
+                            $meta.Signer = $embedded[0] + ' ' + $embedded[1]
+                        } else {
+                            $sig = Get-AuthenticodeSignature -LiteralPath $Image -ErrorAction Stop
+                            $meta.Signer = if ($sig.Status -eq 'Valid') { '(Verified)' } else { '(Not verified)' }
+                            if ($sig.SignerCertificate) {
+                                $meta.Signer += ' ' + $sig.SignerCertificate.GetNameInfo([Security.Cryptography.X509Certificates.X509NameType]::SimpleName,$false)
+                            }
+                            # Prefer a published catalog over a machine-local test certificate.
+                            if ($embedded -and ($sig.Status -ne 'Valid' -or $sig.SignatureType -ne 'Catalog')) {
+                                $meta.Signer = $embedded[0] + ' ' + $embedded[1]
+                            }
+                        }
+                        if ($meta.Signer.StartsWith('(Verified) ')) { $meta.Company = $meta.Signer }
+                        else { $meta.Company = '(Not Verified) ' + $meta.Company; $meta.Signer = '(Not verified) ' + $meta.Company }
+                    } catch { Add-ScanError $Image $_.Exception.Message }
+                    $stream = [IO.File]::Open($Image,'Open','Read',([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+                    try {
+                        foreach ($algorithm in @('MD5','SHA1','SHA256')) {
+                            $hasher = [Security.Cryptography.HashAlgorithm]::Create($algorithm)
+                            try {
+                                $stream.Position = 0
+                                $column = @{ MD5 = 'MD5'; SHA1 = 'SHA-1'; SHA256 = 'SHA-256' }[$algorithm]
+                                $meta[$column] = [BitConverter]::ToString($hasher.ComputeHash($stream)).Replace('-','')
+                            } finally { $hasher.Dispose() }
+                        }
+                        $stream.Position = 0
+                        if ($stream.Length -gt [int]::MaxValue) { throw 'Image is too large for PE metadata parsing.' }
+                        $bytes = [byte[]]::new([int]$stream.Length)
+                        $read = 0
+                        while ($read -lt $bytes.Length) {
+                            $n = $stream.Read($bytes,$read,$bytes.Length-$read)
+                            if (-not $n) { throw 'Image changed or was truncated while reading.' }
+                            $read += $n
+                        }
+                        try {
+                            $pe = [EmbeddedAutoruns.PeHashes]::Read($bytes)
+                            $meta['PESHA-1'] = $pe.SHA1
+                            $meta['PESHA-256'] = $pe.SHA256
+                            $meta.IMP = $pe.Imports
+                        } catch { Add-ScanError $Image $_.Exception.Message }
+                    } finally { $stream.Dispose() }
+                } catch {
+                    Add-ScanError $Image $_.Exception.Message
+                    if (-not [IO.File]::Exists($Image)) { $meta['Image Path'] = "File not found: $Image" }
+                }
+                $cache[$Image] = $meta
+            }
+            foreach ($field in $cache[$Image].Keys) {
+                if ($field -eq 'Description' -and -not $cache[$Image][$field]) { continue }
+                $row[$field] = [string]$cache[$Image][$field]
+            }
+        }
+        if ($FallbackDescription -and $category -in 'Scheduled Tasks','Services','Drivers','Packaged Apps','Network Providers') {
+            if ($category -in 'Services','Drivers' -and $FallbackDescription.EndsWith(': ')) {
+                $row.Description = $FallbackDescription + [string]$cache[$Image].Description
+            } else { $row.Description = $FallbackDescription }
+        }
+        if ($row.MD5 -or $IncludeUnhashed) { $rows.Add([pscustomobject]$row) }
+    }
+    function Read-AutorunValues([string]$Path, [bool]$PreferSystem32 = $false, [bool]$Wow = $false, [bool]$SkipDefault = $false) {
+        $key = Open-AutorunKey $Path
+        if (-not $key) { return }
+        try {
+            foreach ($name in $key.GetValueNames()) {
+                if ($SkipDefault -and -not $name) { continue }
+                $val = $key.GetValue($name,$null,'DoNotExpandEnvironmentNames')
+                if ($val -isnot [string] -or -not $val.Trim()) { continue }
+                Add-AutorunEntry $Path $name $val.Trim() (Resolve-AutorunImage $val $PreferSystem32 $Wow)
+            }
+        } finally { $key.Dispose() }
+    }
+    function Read-AutorunDelimited([string]$Path, [string]$Name, [string]$Delimiter = '', [bool]$Wow = $false, [bool]$PreferSystem32 = $true) {
+        $val = Get-AutorunValue $Path $Name
+        foreach ($item in @($val)) {
+            if ($item -isnot [string]) { continue }
+            $parts = if ($Delimiter) { $item.Split([char[]]$Delimiter,[StringSplitOptions]::RemoveEmptyEntries) } else { @($item) }
+            foreach ($part in $parts) {
+                $token = $part.Trim()
+                if (-not $token -or $token -eq '""' -or $token -eq '0') { continue }
+                $imageToken = $token -replace '^autocheck\s+',''
+                Add-AutorunEntry "$Path\$Name" $token $token (Resolve-AutorunImage $imageToken $PreferSystem32 $Wow)
+            }
+        }
+    }
+    function Read-AutorunClsids([string]$Path, [bool]$Wow = $false) {
+        foreach ($sub in Get-AutorunSubkeys $Path) {
+            $default = [string](Get-AutorunValue "$Path\$sub")
+            $name = $sub
+            $clsid = ''
+            if ($sub.StartsWith('{')) {
+                $clsid = $sub
+                if ($default -and -not $default.StartsWith('{')) { $name = $default }
+            } elseif ($default.StartsWith('{')) { $clsid = $default }
+            else { $clsid = [string](Get-AutorunValue "$Path\$sub" 'CLSID') }
+            $classBase = if ($Wow -and $category -eq 'Internet Explorer') { 'HKLM\SOFTWARE\Wow6432Node\Classes\CLSID' } else { 'HKLM\SOFTWARE\Classes\CLSID' }
+            $friendly = Get-AutorunValue "$classBase\$clsid"
+            if (-not $friendly) { $friendly = Get-AutorunValue "HKCU\Software\Classes\CLSID\$clsid" }
+            if ($sub.StartsWith('{')) {
+                if ($category -eq 'Explorer' -and $default -and -not $default.StartsWith('{')) { $name = $default }
+                elseif ($friendly) { $name = $friendly }
+                else {
+                    $image = Resolve-AutorunClsid $clsid $Wow
+                    if ($image -and [IO.File]::Exists($image)) { $name = [Diagnostics.FileVersionInfo]::GetVersionInfo($image).FileDescription }
+                    if (-not $name) { $name = $sub }
+                }
+            }
+            $name = $name.Trim()
+            $image = Resolve-AutorunClsid $clsid $Wow
+            if ($image) { Add-AutorunEntry $Path $name (Resolve-AutorunClsid $clsid $Wow $true) $image }
+        }
+    }
+    function Read-AutorunSubkeyValue([string]$Path, [string]$Value, [string]$Display = '', [bool]$Wow = $false) {
+        foreach ($sub in Get-AutorunSubkeys $Path) {
+            $val = Get-AutorunValue "$Path\$sub" $Value
+            if ($val -isnot [string] -or -not $val.Trim()) { continue }
+            $name = if ($Display) { Get-AutorunValue "$Path\$sub" $Display } else { $null }
+            if (-not $name) { $name = $sub }
+            if ($category -eq 'Winsock Providers') { $name = Resolve-AutorunResource $name }
+            Add-AutorunEntry $Path $name $val.Trim() (Resolve-AutorunImage $val $true ($Wow -and $category -ne 'Winsock Providers'))
+        }
+    }
+    function Read-AutorunStartup([string]$Directory) {
+        if (-not $Directory -or -not [IO.Directory]::Exists($Directory)) { return }
+        $shell = $null
+        try {
+            foreach ($file in Get-ChildItem -LiteralPath $Directory -File -Force -ErrorAction Stop) {
+                if ($file.Name -eq 'desktop.ini') { continue }
+                $image = $file.FullName
+                $launch = $image
+                if ($file.Extension -eq '.lnk') {
+                    if (-not $shell) { $shell = New-Object -ComObject WScript.Shell }
+                    $link = $shell.CreateShortcut($file.FullName)
+                    try {
+                        if ($link.TargetPath) {
+                            $image = Expand-AutorunEnvironment $link.TargetPath
+                        }
+                    } finally { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($link) }
+                }
+                Add-AutorunEntry $Directory $file.Name $launch $image
+            }
+        } finally { if ($shell) { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($shell) } }
+    }
+    function Read-AutorunTasks($Folder) {
+        foreach ($task in $Folder.GetTasks(1)) {
+            try {
+                foreach ($action in $task.Definition.Actions) {
+                    if ($action.Type -eq 0) {
+                        $launch = ([string]$action.Path).Trim('"')
+                        if ($launch -notmatch '(?i)(^|\\)rundll32(\.exe)?$') { $launch = Resolve-AutorunImage $launch }
+                        if ($action.Arguments) { $launch += ' ' + $action.Arguments }
+                        $imageCommand = [string]$action.Path
+                        if ($imageCommand -match '(?i)(^|\\)rundll32(\.exe)?$' -and $action.Arguments) { $imageCommand = ([string]$action.Arguments) -replace '^(?:/[a-z]+\s+)+','' }
+                        $description = [string]$task.Definition.RegistrationInfo.Description
+                        Add-AutorunEntry 'Task Scheduler' $task.Path $launch (Resolve-AutorunImage $imageCommand) $task.Enabled $description
+                    } elseif ($action.Type -eq 5) {
+                        $image = Resolve-AutorunClsid $action.ClassId
+                        $launch = Resolve-AutorunClsid $action.ClassId $false $true
+                        if ($action.Data) { $launch += ' ' + $action.Data }
+                        if ($image) { Add-AutorunEntry 'Task Scheduler' $task.Path $launch $image $task.Enabled }
+                    }
+                }
+            } catch { Add-ScanError $task.Path $_.Exception.Message }
+            finally { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($task) }
+        }
+        foreach ($sub in $Folder.GetFolders(0)) {
+            try { Read-AutorunTasks $sub }
+            catch { Add-ScanError $sub.Path $_.Exception.Message }
+            finally { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($sub) }
+        }
+    }
+    function Read-AutorunCategory([bool]$System) {
+        $cv = 'Microsoft\Windows\CurrentVersion'
+        $nt = 'Microsoft\Windows NT\CurrentVersion'
+        $sm = 'HKLM\System\CurrentControlSet\Control\Session Manager'
+        $control = 'HKLM\SYSTEM\CurrentControlSet\Control'
+        switch ($category) {
+            'Logon' {
+                if ($System) {
+                    Read-AutorunDelimited 'HKLM\System\CurrentControlSet\Control\Terminal Server\Wds\rdpwd' 'StartupPrograms' ' '
+                    foreach ($path in @("HKLM\SOFTWARE\$cv\Run","HKLM\SOFTWARE\$cv\RunOnce","HKLM\SOFTWARE\$cv\Policies\Explorer\Run","HKLM\SOFTWARE\Wow6432Node\$cv\Run","HKLM\SOFTWARE\Wow6432Node\$cv\RunOnce")) {
+                        Read-AutorunValues $path $false ($path -match 'Wow6432Node')
+                    }
+                    Read-AutorunDelimited "HKLM\SOFTWARE\$nt\Winlogon" 'Shell' ','
+                    Read-AutorunDelimited "$control\SafeBoot" 'AlternateShell'
+                    Read-AutorunDelimited "HKLM\Software\$nt\Winlogon" 'UserInit' ','
+                    Read-AutorunDelimited "HKLM\Software\$nt\Winlogon" 'VmApplet'
+                    foreach ($wow in @($false,$true)) {
+                        $base = if ($wow) { 'HKLM\SOFTWARE\Wow6432Node' } else { 'HKLM\SOFTWARE' }
+                        $path = "$base\Microsoft\Active Setup\Installed Components"
+                        foreach ($sub in Get-AutorunSubkeys $path) {
+                            $stub = Get-AutorunValue "$path\$sub" 'StubPath'
+                            $component = Get-AutorunValue "$path\$sub" 'ShellComponent'
+                            if ($component) { $stub = $component }
+                            if ($stub -is [string] -and $stub.Trim()) {
+                                $stub = Expand-AutorunEnvironment $stub
+                                $name = Get-AutorunValue "$path\$sub"
+                                if (-not $name) { $name = 'n/a' }
+                                $image = Resolve-AutorunImage $stub $true $wow
+                                if ($stub -match '(?i)^"?[^"]*?rundll32\.exe"?\s+(.+)$') {
+                                    $stub = Resolve-AutorunImage $Matches[1] $true $wow
+                                    $image = Resolve-AutorunImage ($stub -replace '(?i)\\Syswow64\\','\System32\')
+                                }
+                                Add-AutorunEntry $path $name $stub.Trim() $image
+                            }
+                        }
+                    }
+                    Read-AutorunDelimited "HKLM\Software\$nt\Windows" 'IconServiceLib'
+                    Read-AutorunStartup ([Environment]::GetFolderPath('CommonStartup'))
+                } else {
+                    foreach ($sub in @('Run','RunOnce','Policies\Explorer\Run')) { Read-AutorunValues "HKCU\SOFTWARE\$cv\$sub" }
+                    Read-AutorunDelimited 'HKCU\Environment' 'UserInitMprLogonScript' '' $false $false
+                    $startup = Get-AutorunValue "HKCU\Software\$cv\Explorer\User Shell Folders" 'Startup'
+                    if (-not $startup) { $startup = "$profilePath\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup" }
+                    Read-AutorunStartup (Expand-AutorunEnvironment $startup)
+                }
+            }
+            'Explorer' {
+                if (-not $System) { return }
+                Read-AutorunClsids "HKLM\SOFTWARE\$cv\Explorer\ShellServiceObjects"
+                Read-AutorunClsids 'HKLM\SOFTWARE\Classes\Protocols\Filter'
+                Read-AutorunClsids 'HKLM\SOFTWARE\Classes\Protocols\Handler'
+                foreach ($sub in @('*\ShellEx\ContextMenuHandlers','Drive\ShellEx\ContextMenuHandlers','*\ShellEx\PropertySheetHandlers','AllFileSystemObjects\ShellEx\ContextMenuHandlers','AllFileSystemObjects\ShellEx\PropertySheetHandlers','Directory\ShellEx\ContextMenuHandlers','Directory\ShellEx\PropertySheetHandlers','Directory\ShellEx\CopyHookHandlers','Directory\Background\ShellEx\ContextMenuHandlers','Folder\ShellEx\ContextMenuHandlers','Folder\ShellEx\DragDropHandlers','Folder\ShellEx\PropertySheetHandlers')) {
+                    Read-AutorunClsids "HKLM\Software\Classes\$sub"
+                }
+                Read-AutorunClsids "HKLM\Software\$cv\Explorer\ShellIconOverlayIdentifiers"
+                Read-AutorunClsids "HKLM\SOFTWARE\Wow6432Node\$cv\Explorer\ShellServiceObjects" $true
+                Read-AutorunClsids "HKLM\Software\Wow6432Node\$cv\Explorer\ShellIconOverlayIdentifiers" $true
+            }
+            'Internet Explorer' {
+                if ($System) {
+                    foreach ($wow in @($false,$true)) {
+                        $base = if ($wow) { 'HKLM\Software\Wow6432Node' } else { 'HKLM\Software' }
+                        Read-AutorunClsids "$base\$cv\Explorer\Browser Helper Objects" $wow
+                        $path = "$base\Microsoft\Internet Explorer\Extensions"
+                        foreach ($sub in Get-AutorunSubkeys $path) {
+                            $name = Get-AutorunValue "$path\$sub" 'ButtonText'
+                            if (-not $name) { $name = Get-AutorunValue "$path\$sub" 'MenuText' }
+                            if (-not $name) { $name = $sub }
+                            $launch = Get-AutorunValue "$path\$sub" 'Exec'
+                            if ($launch) { $image = Resolve-AutorunImage $launch $false $wow }
+                            else { $launch = Get-AutorunValue "$path\$sub" 'ClsidExtension'; $image = Resolve-AutorunClsid $launch $wow }
+                            if ($image) {
+                                if ($launch -match '^\{') { $launch = Resolve-AutorunClsid $launch $wow $true }
+                                Add-AutorunEntry $path $name $launch $image
+                            }
+                        }
+                    }
+                } else {
+                    $path = 'HKCU\Software\Microsoft\Internet Explorer\UrlSearchHooks'
+                    $key = Open-AutorunKey $path
+                    if ($key) {
+                        try {
+                            foreach ($name in $key.GetValueNames()) {
+                                if (-not $name.StartsWith('{')) { continue }
+                                $image = Resolve-AutorunClsid $name
+                                if (-not $image) { $image = Resolve-AutorunClsid $name $true }
+                                $friendly = Get-AutorunValue "HKLM\SOFTWARE\Classes\CLSID\$name"
+                                $entryName = if ($friendly) { $friendly } else { $name }
+                                Add-AutorunEntry $path $entryName $image $image
+                            }
+                        } finally { $key.Dispose() }
+                    }
+                }
+            }
+            'Scheduled Tasks' {
+                if (-not $System) { return }
+                $scheduler = New-Object -ComObject Schedule.Service
+                try {
+                    $scheduler.Connect()
+                    $folder = $scheduler.GetFolder('\')
+                    try { Read-AutorunTasks $folder }
+                    finally { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($folder) }
+                } finally { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($scheduler) }
+            }
+            { $_ -in 'Services','Drivers' } {
+                if (-not $System) { return }
+                $drivers = $category -eq 'Drivers'
+                $path = 'HKLM\System\CurrentControlSet\Services'
+                foreach ($name in Get-AutorunSubkeys $path) {
+                    try {
+                        $type = Get-AutorunValue "$path\$name" 'Type'
+                        $start = Get-AutorunValue "$path\$name" 'Start'
+                        if ($null -eq $type -or $null -eq $start) { continue }
+                        if ($drivers) { if ($type -notin 1,2) { continue } }
+                        elseif (-not ($type -band 0xf0)) { continue }
+                        $launch = (Expand-AutorunEnvironment ([string](Get-AutorunValue "$path\$name" 'ImagePath'))).Trim()
+                        $image = ''
+                        if ($drivers) {
+                            if (-not $launch) {
+                                $default = "$system32\Drivers\$name.sys"
+                                if ([IO.File]::Exists($default)) { $image = $default; $launch = $default }
+                            } else {
+                                $normalized = (Expand-AutorunEnvironment $launch) -replace '^"([^"]+)".*','$1'
+                                $normalized = $normalized -replace '^\\\?\?\\',''
+                                $normalized = $normalized -replace '^\\?SystemRoot\\',"$env:WINDIR\"
+                                $normalized = [regex]::Replace($normalized,'(?i)^\\?(system32\\)',[Text.RegularExpressions.MatchEvaluator]{param($m) "$env:WINDIR\" + $m.Groups[1].Value})
+                                $image = Resolve-AutorunImage $normalized
+                            }
+                        } else {
+                            if (-not $launch) { continue }
+                            $dll = Get-AutorunValue "$path\$name\Parameters" 'ServiceDll'
+                            if (-not $dll) { $dll = Get-AutorunValue "$path\$name" 'ServiceDll' }
+                            if ($dll) { $image = Resolve-AutorunImage $dll }
+                            if (-not $image) { $image = Resolve-AutorunImage $launch }
+                        }
+                        if (-not $image -and -not $launch) { continue }
+                        $desc = Resolve-AutorunResource ([string](Get-AutorunValue "$path\$name" 'Description'))
+                        $rawDisplay = [string](Get-AutorunValue "$path\$name" 'DisplayName')
+                        $display = Resolve-AutorunResource $rawDisplay
+                        if (-not $display) { $display = $name }
+                        if ($display -eq $name) { $display = $name }
+                        if ($display -match '^@[^,]+,-\d+$') { $display = $name }
+                        if ($desc -match '^@[^,]+,-\d+$') { $desc = '' }
+                        if ($desc) { $desc = $display + ': ' + $desc } else { $desc = $display + ': ' }
+                        $controller = [System.ServiceProcess.ServiceController]::new($name)
+                        try { $null = $controller.get_StartType() }
+                        catch [System.InvalidOperationException] {
+                            Add-ScanError "$path\$name (SCM configuration)" $_.Exception.Message
+                            $desc = ''
+                        } finally { $controller.Dispose() }
+                        if ($drivers) { $launch = $image }
+                        Add-AutorunEntry $path $name $launch $image ($start -ne 4) $desc
+                    } catch { Add-ScanError "$path\$name" $_.Exception.Message }
+                }
+                if ($drivers) { Read-AutorunValues "HKLM\SOFTWARE\$nt\Font Drivers" $true $false $true }
+            }
+            'Codecs' {
+                if (-not $System) { return }
+                foreach ($wow in @($false,$true)) {
+                    $base = if ($wow) { 'HKLM\Software\Wow6432Node' } else { 'HKLM\Software' }
+                    Read-AutorunValues "$base\$nt\Drivers32" $true $wow $true
+                    foreach ($clsid in @('{083863F1-70DE-11d0-BD40-00A0C911CE86}','{AC757296-3522-4E11-9862-C17BE5A1767E}','{7ED96837-96F0-4812-B211-F13C24117ED3}')) {
+                        $path = "$base\Classes\CLSID\$clsid\Instance"
+                        foreach ($sub in Get-AutorunSubkeys $path) {
+                            $target = Get-AutorunValue "$path\$sub" 'CLSID'
+                            if (-not $target) { $target = $sub }
+                            $name = Get-AutorunValue "$path\$sub" 'FriendlyName'
+                            if (-not $name -or $clsid -ne '{083863F1-70DE-11d0-BD40-00A0C911CE86}') { $name = $sub }
+                            if ($clsid -eq '{083863F1-70DE-11d0-BD40-00A0C911CE86}') {
+                                $friendly = Get-AutorunValue "$base\Classes\CLSID\$target"
+                                if ($friendly) { $name = $friendly }
+                            }
+                            $image = Resolve-AutorunClsid $target $wow
+                            $launch = Resolve-AutorunClsid $target $wow $true
+                            if ($wow -and $clsid -eq '{083863F1-70DE-11d0-BD40-00A0C911CE86}') {
+                                $image = $image -replace '(?i)\\Syswow64\\','\SysWOW64\'
+                                $launch = $image
+                            }
+                            if ($image) { Add-AutorunEntry $path $name $launch $image }
+                        }
+                    }
+                }
+            }
+            'Boot Execute' {
+                if ($System) { foreach ($value in @('BootExecute','SetupExecute','Execute','S0InitialCommand')) { Read-AutorunDelimited $sm $value } }
+            }
+            'Image Hijacks' {
+                if (-not $System) { return }
+                Read-AutorunSubkeyValue "HKLM\SOFTWARE\$nt\Image File Execution Options" 'Debugger'
+                Read-AutorunSubkeyValue "HKLM\SOFTWARE\Wow6432Node\$nt\Image File Execution Options" 'Debugger' '' $true
+                $path = 'HKLM\SOFTWARE\Classes\Htmlfile\Shell\Open\Command'
+                $val = Get-AutorunValue $path
+                if ($val -is [string] -and $val.Trim()) {
+                    $image = Resolve-AutorunImage $val $false
+                    Add-AutorunEntry "$path\(Default)" $image $val.Trim() $image
+                }
+            }
+            'AppInit' {
+                if (-not $System) { return }
+                Read-AutorunDelimited "HKLM\SOFTWARE\$nt\Windows" 'AppInit_DLLs' ','
+                Read-AutorunValues "$sm\AppCertDlls" $true $false $true
+                Read-AutorunDelimited "HKLM\SOFTWARE\Wow6432Node\$nt\Windows" 'AppInit_DLLs' ',' $true
+            }
+            'Known DLLs' {
+                if (-not $System) { return }
+                $path = "$sm\KnownDlls"
+                $key = Open-AutorunKey $path
+                if ($key) {
+                    try {
+                        foreach ($name in $key.GetValueNames()) {
+                            if (-not $name -or $name -in 'DllDirectory','DllDirectory32') { continue }
+                            $dll = $key.GetValue($name,$null,'DoNotExpandEnvironmentNames')
+                            if ($dll -isnot [string] -or -not $dll.Trim()) { continue }
+                            Add-AutorunEntry $path $name "$env:WINDIR\system32\$($dll.Trim())" "$env:WINDIR\system32\$($dll.Trim())"
+                            if ([Environment]::Is64BitOperatingSystem) { Add-AutorunEntry $path $name "$syswow64\$($dll.Trim())" "$syswow64\$($dll.Trim())" }
+                        }
+                    } finally { $key.Dispose() }
+                }
+            }
+            'Winlogon' {
+                if ($System) {
+                    Read-AutorunDelimited 'HKLM\SYSTEM\Setup' 'CmdLine'
+                    Read-AutorunDelimited "HKLM\SOFTWARE\$nt\Winlogon" 'Taskman'
+                    Read-AutorunDelimited "$control\BootVerificationProgram" 'ImagePath'
+                    foreach ($sub in @('Credential Providers','Credential Provider Filters','PLAP Providers')) { Read-AutorunClsids "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Authentication\$sub" }
+                    $path = "HKLM\SOFTWARE\$nt\Winlogon\GpExtensions"
+                    foreach ($sub in Get-AutorunSubkeys $path) {
+                        $dll = Get-AutorunValue "$path\$sub" 'DllName'
+                        if ($dll -isnot [string] -or -not $dll.Trim()) { continue }
+                        $name = Get-AutorunValue "$path\$sub" 'DisplayName'
+                        if (-not $name) { $name = Get-AutorunValue "$path\$sub" }
+                        if (-not $name) { $name = $sub }
+                        $name = Resolve-AutorunResource $name
+                        Add-AutorunEntry $path $name (Expand-AutorunEnvironment $dll.Trim()) (Resolve-AutorunImage $dll)
+                    }
+                } else {
+                    Read-AutorunDelimited 'HKCU\SOFTWARE\Policies\Microsoft\Windows\Control Panel\Desktop' 'Scrnsave.exe'
+                    Read-AutorunDelimited 'HKCU\Control Panel\Desktop' 'Scrnsave.exe'
+                }
+            }
+            'Winsock Providers' {
+                if (-not $System) { return }
+                foreach ($suffix in @('','64')) {
+                    $wow = $suffix -eq ''
+                    $path = "HKLM\System\CurrentControlSet\Services\WinSock2\Parameters\Protocol_Catalog9\Catalog_Entries$suffix"
+                    foreach ($sub in Get-AutorunSubkeys $path) {
+                        $bytes = Get-AutorunValue "$path\$sub" 'PackedCatalogItem'
+                        if ($bytes -isnot [byte[]] -or $bytes.Length -lt 260) { continue }
+                        $dll = [Text.Encoding]::Default.GetString($bytes,0,260).Split([char]0)[0]
+                        $name = $sub
+                        if ($bytes.Length -ge 380) {
+                            $count = [Math]::Min(510,($bytes.Length-376) -band -2)
+                            $display = [Text.Encoding]::Unicode.GetString($bytes,376,$count).Split([char]0)[0]
+                            if ($display) { $name = $display }
+                        }
+                        $name = Resolve-AutorunResource $name
+                        if ($dll) { Add-AutorunEntry $path $name $dll (Resolve-AutorunImage $dll $true $false) }
+                    }
+                    $path = "HKLM\System\CurrentControlSet\Services\WinSock2\Parameters\NameSpace_Catalog5\Catalog_Entries$suffix"
+                    Read-AutorunSubkeyValue $path 'LibraryPath' 'DisplayString' $wow
+                }
+            }
+            'Print Monitors' {
+                if (-not $System) { return }
+                foreach ($sub in @('Monitors','Providers')) {
+                    $path = "HKLM\System\CurrentControlSet\Control\Print\$sub"
+                    foreach ($name in Get-AutorunSubkeys $path) {
+                        $dll = Get-AutorunValue "$path\$name" 'Driver'
+                        if ($null -eq $dll) { $dll = Get-AutorunValue "$path\$name" 'Name' }
+                        $display = Get-AutorunValue "$path\$name" 'DisplayName'
+                        if (-not $display) { $display = $name }
+                        if ($dll -is [string] -and $dll.Trim()) { Add-AutorunEntry $path $display $dll.Trim() (Resolve-AutorunImage $dll) }
+                    }
+                }
+            }
+            'LSA Providers' {
+                if (-not $System) { return }
+                Read-AutorunDelimited "$control\SecurityProviders" 'SecurityProviders' ','
+                foreach ($name in @('Authentication Packages','Notification Packages','Security Packages')) { Read-AutorunDelimited "$control\Lsa" $name }
+                Read-AutorunDelimited "$control\Lsa\OSConfig" 'Security Packages'
+            }
+            'Network Providers' {
+                if (-not $System) { return }
+                $path = "$control\NetworkProvider\Order"
+                foreach ($provider in ([string](Get-AutorunValue $path 'ProviderOrder')).Split(',')) {
+                    if (-not $provider.Trim()) { continue }
+                    $sub = "HKLM\SYSTEM\CurrentControlSet\Services\$($provider.Trim())\networkprovider"
+                    $dll = Get-AutorunValue $sub 'ProviderPath'
+                    $name = $provider.Trim()
+                    $description = [string](Get-AutorunValue $sub 'Name')
+                    if ($dll -is [string] -and $dll.Trim()) { Add-AutorunEntry $path $name $dll.Trim() (Resolve-AutorunImage $dll) $true $description }
+                }
+            }
+            'WMI' {
+                if (-not $System) { return }
+                foreach ($class in @('CommandLineEventConsumer','ActiveScriptEventConsumer')) {
+                    try {
+                        foreach ($consumer in Get-CimInstance -Namespace root\subscription -ClassName $class -ErrorAction Stop) {
+                            $command = if ($class -eq 'CommandLineEventConsumer') { $consumer.CommandLineTemplate } else { $consumer.ScriptFileName }
+                            if ($consumer.Name -or $command) { Add-AutorunEntry 'WMI' $consumer.Name $command (Resolve-AutorunImage $command) }
+                        }
+                    } catch { Add-ScanError "root\subscription\$class" $_.Exception.Message }
+                }
+            }
+            'Office' {
+                $bases = if ($System) { @('HKLM\Software','HKLM\Software\Wow6432Node') } else { @('HKCU\Software') }
+                foreach ($base in $bases) {
+                    $wow = $base -match 'Wow6432Node'
+                    foreach ($app in @('Word','Excel','Outlook','PowerPoint','Access','OneNote','Visio')) {
+                        $path = "$base\Microsoft\Office\$app\Addins"
+                        foreach ($progId in Get-AutorunSubkeys $path) {
+                            $classBase = if ($wow) { 'HKLM\Software\Wow6432Node\Classes' } else { 'HKLM\Software\Classes' }
+                            $clsid = Get-AutorunValue "HKCU\Software\Classes\$progId\CLSID"
+                            if (-not $clsid) { $clsid = Get-AutorunValue "$classBase\$progId\CLSID" }
+                            $image = Resolve-AutorunClsid $clsid $wow
+                            if ($image) { Add-AutorunEntry $path $progId $image $image }
+                        }
+                    }
+                }
+            }
+            'Packaged Apps' {
+                if ($System) { return }
+                $path = 'HKCU\Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\SystemAppData'
+                $packages = if ($context.Sid -eq $currentSid) { @(Get-AppxPackage -ErrorAction Stop) } else { @(Get-AppxPackage -User $context.Sid -ErrorAction Stop) }
+                foreach ($family in Get-AutorunSubkeys $path) {
+                    $package = $packages | Where-Object PackageFamilyName -eq $family | Select-Object -First 1
+                    $manifest = $null
+                    if ($package -and $package.InstallLocation) {
+                        $settings = [Xml.XmlReaderSettings]::new()
+                        $settings.DtdProcessing = [Xml.DtdProcessing]::Prohibit
+                        $settings.XmlResolver = $null
+                        $reader = [Xml.XmlReader]::Create((Join-Path $package.InstallLocation 'AppxManifest.xml'),$settings)
+                        try {
+                            $manifest = [Xml.XmlDocument]::new()
+                            $manifest.XmlResolver = $null
+                            $manifest.Load($reader)
+                        } finally { $reader.Dispose() }
+                    }
+                    foreach ($task in Get-AutorunSubkeys "$path\$family") {
+                        $state = Get-AutorunValue "$path\$family\$task" 'State'
+                        if ($null -eq $state) { continue }
+                        $image = ''
+                        $name = "$family\$task"
+                        if ($manifest) {
+                            foreach ($extension in $manifest.SelectNodes('//*[local-name()="Extension" and @Category="windows.startupTask"]')) {
+                                $startup = $extension.SelectSingleNode('*[local-name()="StartupTask"]')
+                                if (-not $startup -or $startup.GetAttribute('TaskId') -ne $task) { continue }
+                                $executable = $extension.GetAttribute('Executable')
+                                if (-not $executable) {
+                                    $application = $extension.SelectSingleNode('ancestor::*[local-name()="Application"]')
+                                    if ($application) { $executable = $application.GetAttribute('Executable') }
+                                }
+                                if ($executable) { $image = Join-Path $package.InstallLocation $executable }
+                                $name = $startup.GetAttribute('DisplayName')
+                                if ($name.StartsWith('ms-resource:')) {
+                                    $resource = $name.Substring(12)
+                                    $uri = if ($resource.StartsWith('//')) { "ms-resource:$resource" } else { "ms-resource://$($package.Name)/resources/$($resource.TrimStart('/'))" }
+                                    $name = Resolve-AutorunResource "@{$($package.PackageFullName)?$uri}"
+                                }
+                                if (-not $name) { $name = "$family\$task" }
+                                break
+                            }
+                        }
+                        if (-not $image) { Add-ScanError "$path\$family\$task" 'Startup task executable could not be resolved from its package manifest.' }
+                        $launch = $path.Substring(5) + "\$family\$task"
+                        Add-AutorunEntry $path $name $launch $image ($state -in 2,4) "Startup Task: $task"
+                    }
+                }
+            }
+            default { throw "Unknown autoruns category: $category" }
+        }
+    }
+    try {
+        foreach ($category in $Categories) {
+            try { Read-AutorunCategory $true }
+            catch { Add-ScanError $category $_.Exception.Message }
+        }
+        $userRoot.Dispose()
+        $userRoot = $null
+        $profiles = [System.Collections.Generic.List[object]]::new()
+        $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+        try { $currentSid = $identity.User.Value; $currentName = $identity.Name }
+        finally { $identity.Dispose() }
+        $profiles.Add([pscustomobject]@{ Sid = $currentSid; Name = $currentName; Path = $env:USERPROFILE })
+        if (-not $CurrentUserOnly) {
+            $category = 'Profiles'
+            $path = 'HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList'
+            foreach ($sid in Get-AutorunSubkeys $path) {
+                if ($sid -eq $currentSid -or $sid -notmatch '^S-1-(5-21|12-1)-' -or $sid.EndsWith('.bak')) { continue }
+                $profileDirectory = Get-AutorunValue "$path\$sid" 'ProfileImagePath'
+                if (-not $profileDirectory) { continue }
+                $name = $sid
+                try { $name = ([Security.Principal.SecurityIdentifier]::new($sid)).Translate([Security.Principal.NTAccount]).Value }
+                catch { Add-ScanError $sid $_.Exception.Message }
+                $profiles.Add([pscustomobject]@{ Sid = $sid; Name = $name; Path = [Environment]::ExpandEnvironmentVariables($profileDirectory) })
+            }
+        }
+        foreach ($context in $profiles) {
+            $profile = $context.Name
+            $profilePath = $context.Path
+            $category = 'Profiles'
+            try {
+                $userRoot = $usersRoot.OpenSubKey($context.Sid)
+                if (-not $userRoot) { $userRoot = [EmbeddedAutoruns.Native]::LoadHive("$profilePath\NTUSER.DAT") }
+                $classesRoot = $usersRoot.OpenSubKey($context.Sid + '_Classes')
+                if (-not $classesRoot) {
+                    $classesFile = "$profilePath\AppData\Local\Microsoft\Windows\UsrClass.dat"
+                    if ([IO.File]::Exists($classesFile)) {
+                        try { $classesRoot = [EmbeddedAutoruns.Native]::LoadHive($classesFile) }
+                        catch { Add-ScanError $classesFile $_.Exception.Message }
+                    }
+                }
+                foreach ($category in $Categories) {
+                    try { Read-AutorunCategory $false }
+                    catch { Add-ScanError $category $_.Exception.Message }
+                }
+            } catch { Add-ScanError "$profilePath\NTUSER.DAT" $_.Exception.Message }
+            finally {
+                if ($classesRoot) { $classesRoot.Dispose(); $classesRoot = $null }
+                if ($userRoot) { $userRoot.Dispose(); $userRoot = $null }
+            }
+        }
+    } finally { $machine.Dispose(); $usersRoot.Dispose() }
+    [pscustomobject]@{ Entries = $rows.ToArray(); Errors = $scanErrors.ToArray() }
+}
+
 $ErrorActionPreference = 'Continue'
 Write-Host "Windows Collector starting on $($env:COMPUTERNAME)..."
 Write-Host "Output directory: $OutputDir"
@@ -391,28 +1419,9 @@ if ($isDomainController) {
     } catch {}
 }
 
-$autorunscPath = Join-Path -Path $env:TEMP -ChildPath '\autorunsc.exe'
-$pinfo = New-Object System.Diagnostics.ProcessStartInfo
-$pinfo.FileName = $autorunscPath
-$pinfo.RedirectStandardError = $true
-$pinfo.RedirectStandardOutput = $true
-$pinfo.UseShellExecute = $false
-$pinfo.Arguments = '-accepteula -a * -ct -s -h -nobanner *'
-$pinfo.Verb = "runas"
-$p = New-Object System.Diagnostics.Process
-$p.StartInfo = $pinfo
-$autorunsc_stdout = ""
-try {
-    $p.Start() | Out-Null
-    $stdout = $p.StandardOutput.ReadToEnd()
-    $stderr = $p.StandardError.ReadToEnd()
-    $p.WaitForExit()
-    $autorunsc_stdout = $stdout | ConvertFrom-Csv -Delimiter "`t" | Where-Object { $_.MD5 -ne '' }
-    $autorunsc_stderr = $stderr
-} catch {
-    $autorunsc_stderr = $_.Exception.Message
-    Write-Error $_
-}
+$autoruns = Invoke-EmbeddedAutoruns
+$autorunsc_stdout = $autoruns.Entries
+$autorunsc_stderr = $autoruns.Errors
 $usersDirectory = Split-Path $env:USERPROFILE -Parent
 try {
 $extensions = @('.exe', '.bat', '.cmd', '.ps1', '.msi', '.jar', '.py', '.sh')

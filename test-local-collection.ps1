@@ -8,6 +8,28 @@
 .EXAMPLE
     .\test-local-collection.ps1
 #>
+param(
+    [switch]$AutorunsOnly,
+    [string]$OutputFile = '.\system-info_localhost.json'
+)
+
+$parseErrors = $null
+$collectorAst = [System.Management.Automation.Language.Parser]::ParseFile(
+    (Join-Path $PSScriptRoot 'windows-collector.ps1'), [ref]$null, [ref]$parseErrors)
+if ($parseErrors) { throw "Cannot parse collector: $parseErrors" }
+$scanner = $collectorAst.Find({
+    param($node)
+    $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Invoke-EmbeddedAutoruns'
+}, $false)
+if (-not $scanner) { throw 'Embedded autoruns scanner is missing.' }
+. ([scriptblock]::Create($scanner.Extent.Text))
+if ($AutorunsOnly) {
+    $autoruns = Invoke-EmbeddedAutoruns
+    [pscustomobject]@{ Autorunsc = @($autoruns.Entries); AutorunscErrors = @($autoruns.Errors) } |
+        ConvertTo-Json -Depth 9 | Set-Content -LiteralPath $OutputFile -Encoding UTF8
+    Write-Host "Saved $($autoruns.Entries.Count) autoruns entries and $($autoruns.Errors.Count) diagnostics to $OutputFile"
+    return
+}
 
 Write-Host "`n=========================================" -ForegroundColor Cyan
 Write-Host " Local Snapshot Collection Test" -ForegroundColor Cyan
@@ -159,8 +181,8 @@ try {
     }
 } catch {}
 
-# Skip autorunsc (requires separate exe), MFT scan, registry watchlist, ACLs, etc. for speed
-# These are tested via the full remote collection path
+$autoruns = Invoke-EmbeddedAutoruns
+# Skip MFT scan, registry watchlist, ACLs, etc. for speed.
 
 Write-Host "`n[2/3] Building snapshot object..." -ForegroundColor Yellow
 
@@ -192,9 +214,10 @@ $snapshot = [PSCustomObject]@{
     EnvironmentVariables = $environmentVariables
     FirewallProfiles = $firewallProfiles
     LoggedOnUsers = $loggedOnUsers
+    Autorunsc = @($autoruns.Entries)
+    AutorunscErrors = @($autoruns.Errors)
 }
 
-$outputFile = ".\system-info_localhost.json"
 Write-Host "`n[3/3] Saving to $outputFile..." -ForegroundColor Yellow
 $snapshot | ConvertTo-Json -Depth 9 | Out-File -FilePath $outputFile -Encoding utf8
 

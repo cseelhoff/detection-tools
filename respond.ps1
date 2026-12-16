@@ -501,15 +501,7 @@ function Invoke-ActionRegistryDelete {
 
 function Invoke-ActionRemovePersistence {
     param($Session, [string]$Target, [hashtable]$Params)
-    # Uses autorunsc to remove an autorun entry — same approach as clear.ps1
-    $result = Invoke-Command -Session $Session -ScriptBlock {
-        param($entry)
-        $autorunscPath = Join-Path $env:TEMP 'autorunsc.exe'
-        if (-not (Test-Path $autorunscPath)) { throw "autorunsc.exe not found on target at $autorunscPath" }
-        $output = & $autorunscPath -d $entry 2>&1
-        [PSCustomObject]@{ Entry=$entry; Output=$output }
-    } -ArgumentList $Target
-    return @{ entry = $Target; output = $result.Output }
+    throw "Generic persistence removal is not supported by the read-only embedded scanner. Use an explicit registry, scheduled-task, service, or file action for '$Target'."
 }
 
 # ---- Network / Firewall ----
