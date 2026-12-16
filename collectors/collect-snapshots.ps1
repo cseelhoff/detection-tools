@@ -111,8 +111,7 @@ $maxConcurrentJobs = 10
 
 # Create an array to hold the job objects
 $jobs = @()
-$jobHostMap = @{}  # jobId → hostname
-$jobHostMap = @{}  # jobId → hostname
+$jobHostMap = @{}  # jobId -> hostname
 
 $ReadFromFileScriptBlock = {
     param($targetHost)
@@ -163,14 +162,14 @@ function Save-CompressedSnapshot {
 
 # Start a job for each target host
 $targetHostsCount = $targetHosts.Count
-$localResults = @{}  # hostname → result for locally-run hosts
+$localResults = @{}  # hostname -> result for locally-run hosts
 for ($i = 0; $i -lt $targetHostsCount; $i++) {
     $targetHost = $targetHosts[$i]
     $hostCred = $hostCredentials[$targetHost]
     $hostAuthType = $hostAuthTypes[$targetHost]
     write-host "running script on host: $targetHost"
 
-    # Check if this is the local machine — run synchronously
+    # Check if this is the local machine -- run synchronously
     $localNames = @('localhost', '127.0.0.1', '::1', '.', $env:COMPUTERNAME, "$env:COMPUTERNAME.$env:USERDNSDOMAIN")
     try { $localNames += [System.Net.Dns]::GetHostName() } catch {}
     $isLocalHost = $targetHost -in $localNames
@@ -193,14 +192,21 @@ for ($i = 0; $i -lt $targetHostsCount; $i++) {
     }
 
     if ($isSshWindows) {
-        Write-Host "  Using SSH collector (synchronous)" -ForegroundColor Cyan
-        $sshWinCollector = Join-Path $PSScriptRoot 'ssh-collect-windows.py'
+        Write-Host "  Using unified SSH collector (synchronous)" -ForegroundColor Cyan
+        $sshCollector = Join-Path $PSScriptRoot 'ssh-collect.py'
         $outputFile = Join-Path (Get-Location) "system-info_$($targetHost).json"
-        # Get password from credential
-        $sshUser = $hostCred.UserName
-        $sshPass = $hostCred.GetNetworkCredential().Password
+        $sshUser = if ($hostCred -is [PSCredential]) { $hostCred.UserName } elseif ($hostCred -is [hashtable]) { $hostCred.UserName } else { 'Administrator' }
+        $sshKey = if ($hostCred -is [hashtable] -and $hostCred.KeyFile) { $hostCred.KeyFile } else { $null }
+        $sshPass = if ($hostCred -is [PSCredential]) { $hostCred.GetNetworkCredential().Password } elseif ($hostCred -is [hashtable]) { $hostCred.Password } else { $null }
+        $prevSshPass = $env:SSH_COLLECT_PASSWORD
         try {
-            $result = & python $sshWinCollector $targetHost $sshUser $sshPass $winCollectorScript $outputFile 2>&1
+            $pyArgs = @($sshCollector, '--platform', 'windows', '--host', $targetHost, '--user', $sshUser, '--collector', $winCollectorScript, '--output', $outputFile)
+            if ($sshKey) {
+                $pyArgs += @('--key-file', $sshKey)
+            } else {
+                $env:SSH_COLLECT_PASSWORD = $sshPass
+            }
+            $result = & python @pyArgs 2>&1
             if ($LASTEXITCODE -eq 0) {
                 Write-Host "  SSH collection complete" -ForegroundColor Green
                 Save-CompressedSnapshot -HostName $targetHost -JsonPath $outputFile
@@ -213,12 +219,18 @@ for ($i = 0; $i -lt $targetHostsCount; $i++) {
             Write-Host "  SSH collection FAILED: $($_.Exception.Message)" -ForegroundColor Red
             $credName = ($inventoryEntries | Where-Object { $_.HostName -eq $targetHost } | Select-Object -First 1).CredentialName
             if ($credName) { Set-CredentialFailed -HostName $targetHost -CredentialName $credName }
+        } finally {
+            if ($null -eq $prevSshPass) {
+                Remove-Item Env:\SSH_COLLECT_PASSWORD -ErrorAction SilentlyContinue
+            } else {
+                $env:SSH_COLLECT_PASSWORD = $prevSshPass
+            }
         }
         Write-Progress -Activity "Processing target hosts" -Status "$($i+1) of $targetHostsCount completed" -PercentComplete ((($i+1) / $targetHostsCount) * 100)
         continue
     }
 
-    # Remote host — use Start-Job for parallel execution
+    # Remote host -- use Start-Job for parallel execution
     # If there are 10 or more running jobs, wait for one to finish
     while (($jobs | Where-Object { $_.State -eq 'Running' }).Count -ge $maxConcurrentJobs) {
         # Wait for any job to finish
@@ -326,15 +338,30 @@ if ($linuxHosts.Count -gt 0) {
                 else { 'root' }
         
         Write-Host "  Collecting: $hostName ($user)..." -NoNewline
-        $result = & python $sshCollector $hostName $user $auth $linuxCollector $outputFile 2>&1
-        if ($LASTEXITCODE -eq 0) {
-            Write-Host " OK" -ForegroundColor Green
-            $linuxSucceeded++
-        } else {
-            Write-Host " FAILED" -ForegroundColor Red
-            Write-Host "    $result" -ForegroundColor Red
-            $linuxFailed++
-            $failedHosts += $hostName
+        $prevSshPass = $env:SSH_COLLECT_PASSWORD
+        try {
+            $pyArgs = @($sshCollector, '--platform', 'linux', '--host', $hostName, '--user', $user, '--collector', $linuxCollector, '--output', $outputFile)
+            if ($auth.StartsWith('KEY:')) {
+                $pyArgs += @('--key-file', $auth.Substring(4))
+            } else {
+                $env:SSH_COLLECT_PASSWORD = $auth
+            }
+            $result = & python @pyArgs 2>&1
+            if ($LASTEXITCODE -eq 0) {
+                Write-Host " OK" -ForegroundColor Green
+                $linuxSucceeded++
+            } else {
+                Write-Host " FAILED" -ForegroundColor Red
+                Write-Host "    $result" -ForegroundColor Red
+                $linuxFailed++
+                $failedHosts += $hostName
+            }
+        } finally {
+            if ($null -eq $prevSshPass) {
+                Remove-Item Env:\SSH_COLLECT_PASSWORD -ErrorAction SilentlyContinue
+            } else {
+                $env:SSH_COLLECT_PASSWORD = $prevSshPass
+            }
         }
     }
 }

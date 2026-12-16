@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Inventory module — loads hosts + credentials from inventory.yml / inventory.sops.yml / targetHosts.txt.
+    Inventory module -- loads hosts + credentials from inventory.yml / inventory.sops.yml / targetHosts.txt.
 .DESCRIPTION
     Provides Get-Inventory which returns a list of resolved host entries, each with:
       - HostName, Platform, CredentialName, Credential (PSCredential or SSH info)
@@ -11,8 +11,8 @@
       3. Interactive prompt (with option to save)
     
     File resolution order:
-      1. inventory.sops.yml (SOPS-encrypted — requires sops + age key)
-      2. inventory.yml (plaintext — warns)
+      1. inventory.sops.yml (SOPS-encrypted -- requires sops + age key)
+      2. inventory.yml (plaintext -- warns)
       3. targetHosts.txt (legacy single-credential mode)
 #>
 
@@ -123,7 +123,7 @@ function Save-InventoryCredential {
     $isSops = $InventoryPath -match '\.sops\.'
     
     if ($isSops) {
-        # For SOPS files, decrypt → modify → re-encrypt
+        # For SOPS files, decrypt -> modify -> re-encrypt
         $sopsCmd = Get-Command sops -ErrorAction SilentlyContinue
         if (-not $sopsCmd) {
             Write-Host "  Cannot auto-save: sops not available" -ForegroundColor Yellow
@@ -150,7 +150,7 @@ function Save-InventoryCredential {
             
             # Update host to reference credential
             if ($content -match "^\s+${HostName}:" ) {
-                # Host exists — add/update credential line
+                # Host exists -- add/update credential line
                 $content = $content -replace "(  ${HostName}:.*?)(\n  \S)", "`$1`n    credential: ${CredentialName}`$2"
             }
             
@@ -171,7 +171,7 @@ function Save-InventoryCredential {
             return $false
         }
     } else {
-        # Plaintext inventory — direct YAML append/modify
+        # Plaintext inventory -- direct YAML append/modify
         try {
             $content = Get-Content $InventoryPath -Raw
             
@@ -215,13 +215,13 @@ function Request-CredentialInteractive {
         [hashtable]$Inventory
     )
     
-    $results = @{}  # hostname → { CredentialName, Credential, CredDef, Platform }
+    $results = @{}  # hostname -> { CredentialName, Credential, CredDef, Platform }
     
     if ($UnresolvedHosts.Count -eq 0) { return $results }
     
-    Write-Host "`n  ┌─────────────────────────────────────────────────┐" -ForegroundColor Cyan
-    Write-Host "  │  Credentials needed for $($UnresolvedHosts.Count) host(s)               │" -ForegroundColor Cyan
-    Write-Host "  └─────────────────────────────────────────────────┘" -ForegroundColor Cyan
+    Write-Host "`n  +-------------------------------------------------+" -ForegroundColor Cyan
+    Write-Host "  |  Credentials needed for $($UnresolvedHosts.Count) host(s)               |" -ForegroundColor Cyan
+    Write-Host "  +-------------------------------------------------+" -ForegroundColor Cyan
     
     foreach ($h in $UnresolvedHosts) {
         Write-Host "    - $h" -ForegroundColor White
@@ -375,7 +375,7 @@ $script:FailedCredentials = @{}
 function Set-CredentialFailed {
     param([string]$HostName, [string]$CredentialName)
     $script:FailedCredentials[$HostName] = $CredentialName
-    Write-Host "  Credential '$CredentialName' failed for $HostName — will NOT be auto-saved" -ForegroundColor Red
+    Write-Host "  Credential '$CredentialName' failed for $HostName -- will NOT be auto-saved" -ForegroundColor Red
 }
 
 # ============================================================================
@@ -398,21 +398,22 @@ function Get-Inventory {
     $inventoryPath = $null
     $inventory = $null
     
+    $repoRoot = Split-Path -Parent $scriptDir
     if ($Path -and (Test-Path $Path)) {
         $inventoryPath = $Path
     } else {
-        # Auto-discover
-        $candidates = @(
-            (Join-Path $scriptDir 'inventory.sops.yml'),
-            (Join-Path $scriptDir 'inventory.sops.yaml'),
-            (Join-Path $scriptDir 'inventory.yml'),
-            (Join-Path $scriptDir 'inventory.yaml')
-        )
-        foreach ($c in $candidates) {
-            if (Test-Path $c) {
-                $inventoryPath = $c
-                break
+        # Auto-discover in current directory, repo root, and script directory
+        $searchDirs = @((Get-Location).Path, $repoRoot, $scriptDir) | Select-Object -Unique
+        $fileNames = @('inventory.sops.yml', 'inventory.sops.yaml', 'inventory.yml', 'inventory.yaml')
+        foreach ($dir in $searchDirs) {
+            foreach ($fn in $fileNames) {
+                $c = Join-Path $dir $fn
+                if (Test-Path $c) {
+                    $inventoryPath = $c
+                    break
+                }
             }
+            if ($inventoryPath) { break }
         }
     }
     
@@ -433,12 +434,18 @@ function Get-Inventory {
     
     # ---- Fallback: legacy targetHosts.txt ----
     if (-not $inventory -or -not $inventory.hosts -or $inventory.hosts.Count -eq 0) {
-        $legacyPath = Join-Path $scriptDir 'targetHosts.txt'
-        if (Test-Path $legacyPath) {
+        $legacyCandidates = @(
+            (Join-Path (Get-Location).Path 'targetHosts.txt'),
+            (Join-Path $repoRoot 'targetHosts.txt'),
+            (Join-Path $scriptDir 'targetHosts.txt'),
+            (Join-Path $repoRoot 'examples\targetHosts.txt')
+        ) | Select-Object -Unique
+        $legacyPath = $legacyCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+        if ($legacyPath) {
             Write-Host "  Falling back to legacy targetHosts.txt" -ForegroundColor Yellow
             $hosts = (Get-Content $legacyPath -Raw).Split([Environment]::NewLine, [StringSplitOptions]::RemoveEmptyEntries) | Where-Object { $_ -and $_ -notmatch '^\s*#' }
             
-            # All hosts are unresolved — prompt interactively
+            # All hosts are unresolved -- prompt interactively
             $interactiveResults = Request-CredentialInteractive -UnresolvedHosts $hosts -InventoryPath $null -Inventory $null
             
             $entries = @()
@@ -469,7 +476,7 @@ function Get-Inventory {
     
     $resolvedEntries = @()
     $unresolvedHosts = @()
-    $credentialCache = @{}  # credName → PSCredential
+    $credentialCache = @{}  # credName -> PSCredential
     
     foreach ($hostName in $hostEntries.Keys) {
         $hostDef = $hostEntries[$hostName]

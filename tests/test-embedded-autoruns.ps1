@@ -8,12 +8,13 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$CollectorPath = (Join-Path $PSScriptRoot 'windows-collector.ps1'),
+    [string]$CollectorPath = (Join-Path (Split-Path -Parent $PSScriptRoot) 'collectors\windows-collector.ps1'),
     [string]$AutorunscPath,
     [string]$ReferencePath,
     [string]$OutputDirectory = (Join-Path $env:TEMP ('embedded-autoruns-' + [guid]::NewGuid().ToString('N')))
 )
 $ErrorActionPreference = 'Stop'
+$repoRoot = Split-Path -Parent $PSScriptRoot
 $null = New-Item -ItemType Directory -Path $OutputDirectory -Force
 $parseErrors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($CollectorPath,[ref]$null,[ref]$parseErrors)
@@ -43,7 +44,7 @@ foreach ($row in $scan.Entries) {
     }
     if ($row.Category -notin $categories -or $row.Enabled -notin 'enabled','disabled') { throw 'Invalid category or enabled state.' }
 }
-$definitions = Get-Content (Join-Path $PSScriptRoot 'table_definitions.json') -Raw | ConvertFrom-Json
+$definitions = Get-Content (Join-Path $repoRoot 'db\table_definitions.json') -Raw | ConvertFrom-Json
 $table = $definitions | Where-Object { $_.name -eq 'Autorunsc' }
 if (-not $table) { throw 'Autorunsc table definition not found.' }
 $missing = @($table.columns.name | Where-Object { $_ -notin $schema })
@@ -55,7 +56,7 @@ if (@($roundTrip.Autorunsc).Count -ne $scan.Entries.Count) { throw 'Snapshot JSO
 # Exercise the unchanged importer's actual mapping against an in-memory command,
 # not a configured database (the importer deletes/reinserts snapshot rows).
 $importAst = [System.Management.Automation.Language.Parser]::ParseFile(
-    (Join-Path $PSScriptRoot 'import-to-psql.ps1'),[ref]$null,[ref]$parseErrors)
+    (Join-Path $repoRoot 'db\import-to-psql.ps1'),[ref]$null,[ref]$parseErrors)
 if ($parseErrors) { throw "Importer parse errors: $parseErrors" }
 $insert = $importAst.Find({
     param($node)

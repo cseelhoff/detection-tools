@@ -3,9 +3,24 @@
 # Run this from a non-domain-joined workstation before using collect-snapshots.ps1.
 
 #Requires -RunAsAdministrator
+param(
+    [string]$TargetHostsPath = ''
+)
+
+if (-not $TargetHostsPath) {
+    $candidates = @(
+        '.\targetHosts.txt',
+        (Join-Path (Split-Path -Parent $PSScriptRoot) 'examples\targetHosts.txt')
+    )
+    $TargetHostsPath = $candidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+    if (-not $TargetHostsPath) {
+        Write-Error "targetHosts.txt not found. Pass -TargetHostsPath."
+        exit 1
+    }
+}
 
 # Read target hosts
-$targetHosts = (Get-Content -Path '.\targetHosts.txt' -Raw).Split([Environment]::NewLine, [StringSplitOptions]::RemoveEmptyEntries)
+$targetHosts = (Get-Content -Path $TargetHostsPath -Raw).Split([Environment]::NewLine, [StringSplitOptions]::RemoveEmptyEntries)
 
 if ($targetHosts.Count -eq 0) {
     Write-Error "No hosts found in targetHosts.txt"

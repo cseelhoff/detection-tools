@@ -179,7 +179,6 @@ This toolkit automates the full cycle:
 - **PostgreSQL** database server (for storage/analysis)
 - **Npgsql.dll** — .NET PostgreSQL driver (GAC-installed or local path)
 - **sops + age** (optional, recommended) — for encrypted credential storage ([install sops](https://github.com/getsops/sops), [install age](https://github.com/FiloSottile/age))
-- **Python 3 + Flask + Flask-SQLAlchemy** (optional, for the web UI)
 
 ## Configuration
 
@@ -326,19 +325,19 @@ The encrypted file is **safe to commit to git** — SOPS only encrypts values, l
 
 ### Step 1: Collect Snapshots
 
-**Windows hosts:**
+**Windows hosts (and mixed Windows/Linux inventories):**
 ```powershell
-.\collect-snapshots.ps1
+.\collectors\collect-snapshots.ps1
 ```
-Loads inventory → resolves per-host credentials → PSRemotes into each host (up to 10 concurrent) → sends the embedded scanner → collects all data → saves `system-info_<hostname>.json`.
+Loads inventory → resolves per-host credentials → PSRemotes into Windows hosts (or uses unified `collectors/ssh-collect.py` over SSH with `SSH_COLLECT_PASSWORD` / SSH keys for Linux or Windows-SSH hosts) → collects all data → saves `system-info_<hostname>.json`.
 
 Hosts without stored credentials are prompted interactively with the option to save for future use.
 
 #### Embedded Windows autoruns
 
-`Invoke-EmbeddedAutoruns` is self-contained in `windows-collector.ps1`, so standalone,
-SSH-uploaded, and minified collectors need no companion module. `collect-snapshots.ps1`
-invokes `windows-collector.ps1` directly (locally or via `Invoke-Command -FilePath`
+`Invoke-EmbeddedAutoruns` is self-contained in `collectors/windows-collector.ps1`, so standalone,
+SSH-uploaded, and minified collectors need no companion module. `collectors/collect-snapshots.ps1`
+invokes `collectors/windows-collector.ps1` directly (locally or via `Invoke-Command -FilePath`
 over PSRemoting).
 The scanner covers all 19 reference categories in system-wide then per-profile passes.
 Loaded user hives are read directly; unloaded profiles are opened with read-only
@@ -367,10 +366,10 @@ are not used as evidence of parity with the real Sysinternals binary.
 Run scanner-only validation without the full collector's MFT/security-data collection:
 
 ```powershell
-.\test-local-collection.ps1 -AutorunsOnly -OutputFile "$env:TEMP\autoruns-snapshot.json"
-.\test-embedded-autoruns.ps1 -AutorunscPath 'C:\Tools\autorunsc64.exe' -OutputDirectory "$env:TEMP\autoruns-comparison"
-.\minify.ps1 -InputFile .\windows-collector.ps1 -OutputFile "$env:TEMP\windows-collector.min.ps1"
-.\test-embedded-autoruns.ps1 -CollectorPath "$env:TEMP\windows-collector.min.ps1"
+.\tests\test-local-collection.ps1 -AutorunsOnly -OutputFile "$env:TEMP\autoruns-snapshot.json"
+.\tests\test-embedded-autoruns.ps1 -AutorunscPath 'C:\Tools\autorunsc64.exe' -OutputDirectory "$env:TEMP\autoruns-comparison"
+.\utils\minify.ps1 -InputFile .\collectors\windows-collector.ps1 -OutputFile "$env:TEMP\windows-collector.min.ps1"
+.\tests\test-embedded-autoruns.ps1 -CollectorPath "$env:TEMP\windows-collector.min.ps1"
 ```
 
 The comparison command executes only the explicitly supplied existing binary with
@@ -386,44 +385,45 @@ Minification preserves statement newlines and string/here-string contents.
 
 **Linux hosts:**
 ```bash
-./collect-snapshots-linux.sh
+./collectors/collect-snapshots-linux.sh
 ```
-Loads inventory → resolves per-host SSH credentials/keys → SSHes into each host → pipes `linux-collector.py` → saves `system-info_<hostname>.json`.
+Loads inventory → resolves per-host SSH credentials/keys → SSHes into each host → pipes `collectors/linux-collector.py` → saves `system-info_<hostname>.json`.
 
 **Legacy mode** (still works):
 ```bash
-SSH_USER=root SSH_KEY=~/.ssh/id_rsa ./collect-snapshots-linux.sh
+SSH_USER=root SSH_KEY=~/.ssh/id_rsa ./collectors/collect-snapshots-linux.sh
 ```
 
 ### Step 2: Import to Database
 
 ```powershell
-.\import-to-psql.ps1
+.\db\import-to-psql.ps1
 ```
-Auto-creates tables from `table_definitions.json`, imports all JSON snapshots.
+Auto-creates tables from `db/table_definitions.json`, imports all JSON snapshots and bulk file inventory CSVs.
 
 ### Step 3: Analyze
 
-Use the provided SQL files:
-- **`WITH.sql`** — Diff latest vs. oldest autorunsc entries (new/removed persistence)
-- **`CREATE VIEW system_snapshots_view AS.sql`** — Latest snapshot per system
-- **`sql.sql`** — Autorun frequency analysis (rare = suspicious)
-- **`schema-migration.sql`** — Maintenance scripts
+Use the provided SQL files in `db/`:
+- **`db/query-autorun-diff.sql`** — Diff latest vs. oldest autorunsc entries (new/removed persistence)
+- **`db/view-latest-snapshots.sql`** — Latest snapshot per system
+- **`db/query-autorun-frequency.sql`** — Autorun frequency analysis (rare = suspicious)
+- **`db/schema-migration.sql`** — Maintenance scripts
+- **`db/migrate-add-cascade.sql`** — Add `ON DELETE CASCADE` to legacy snapshot FKs
 
 Or run the **offline security analyzer** (PEASS-ng-style) directly against snapshot JSON files:
 
 ```bash
 # Analyze all snapshots in current directory
-python analyze-snapshots.py
+python analysis/analyze-snapshots.py
 
 # Analyze a specific host
-python analyze-snapshots.py system-info_host1.example.local.json
+python analysis/analyze-snapshots.py system-info_host1.example.local.json
 
 # Disable colors (for logging/piping)
-python analyze-snapshots.py --no-color
+python analysis/analyze-snapshots.py --no-color
 
 # Quick summary of all hosts
-python analyze-snapshots.py --summary
+python analysis/analyze-snapshots.py --summary
 ```
 
 This performs ~95% of the checks that winPEAS/linPEAS do (security products, Defender exclusions, ASR rules, credential protection, UAC, privilege escalation vectors, audit policies, logging gaps, firewall, persistence, ACL analysis, credential exposure, etc.) — entirely offline from the JSON snapshots, with colored output and MITRE ATT&CK technique IDs.
@@ -434,16 +434,16 @@ Create a YAML playbook and execute:
 
 ```powershell
 # Dry run — preview actions without executing
-.\respond.ps1 -PlaybookPath .\playbook.yml -WhatIf
+.\response\respond.ps1 -PlaybookPath .\examples\playbook-sample.yml -WhatIf
 
 # Execute with confirmation prompts
-.\respond.ps1 -PlaybookPath .\playbook.yml
+.\response\respond.ps1 -PlaybookPath .\examples\playbook-sample.yml
 
 # Execute without prompts (scripted/automated)
-.\respond.ps1 -PlaybookPath .\playbook.yml -Force
+.\response\respond.ps1 -PlaybookPath .\examples\playbook-sample.yml -Force
 ```
 
-See `playbook-sample.yml` for a complete example covering all action types.
+See `examples/playbook-sample.yml` for a complete example covering all action types.
 
 **Supported Response Actions:**
 
@@ -460,9 +460,17 @@ See `playbook-sample.yml` for a complete example covering all action types.
 | `delete-file` | ✅ | ✅ | Delete a file |
 | `quarantine-file` | ✅ | ✅ | Move to quarantine dir with hash rename |
 | `collect-file` | ✅ | ✅ | Copy file to operator machine |
-| `delete-scheduled-task` | ✅ | — | Remove a scheduled task |
-| `disable-service` | ✅ | ✅ | Disable (and optionally stop) a service |
-| `remove-persistence` | Unsupported | — | Fails explicitly; select `registry-delete`, `delete-scheduled-task`, `disable-service`, or a file action instead |
+| `disable-persistence` | ✅ | — | Reversible Autoruns-style disable (`\AutorunsDisabled` for registry/startup, disable task/service/IFEO) |
+| `remove-persistence` | ✅ | — | Unified persistence removal (`registry-value`, `registry-key`, `registry-token`, `startup-file`, `scheduled-task`, `service`, `driver`, `ifeo-debugger`, `wmi-subscription`) |
+| `disable-registry-persistence` | ✅ | — | Move registry value or subkey to sibling `\AutorunsDisabled` key |
+| `remove-registry-token` | ✅ | — | Strip a single token from delimited or `REG_MULTI_SZ` values (Winlogon, AppInit_DLLs, LSA, BootExecute) |
+| `disable-startup-entry` | ✅ | — | Move Startup folder shortcut/file into `AutorunsDisabled\` subfolder |
+| `remove-startup-entry` | ✅ | — | Delete (or quarantine) a Startup folder shortcut/file |
+| `disable-scheduled-task` | ✅ | — | Disable a scheduled task (supports `\TaskPath\TaskName`) |
+| `delete-scheduled-task` | ✅ | — | Unregister a scheduled task (supports `\TaskPath\TaskName`) |
+| `disable-service` | ✅ | ✅ | Disable (and optionally stop) a service or kernel driver |
+| `delete-service` | ✅ | — | Stop and delete a service/driver (or clear `Parameters\ServiceDll`) |
+| `remove-wmi-subscription` | ✅ | — | Remove `ROOT\subscription` binding, consumer, and optional event filter |
 | `remove-cron` | — | ✅ | Remove a cron entry |
 | `remove-authorized-key` | — | ✅ | Remove an SSH authorized key |
 | `registry-delete` | ✅ | — | Delete registry key or value |
@@ -482,66 +490,79 @@ See `playbook-sample.yml` for a complete example covering all action types.
 
 **Response features:**
 - Full JSON-lines audit log (operator, timestamp, host, action, target, pre-state, result, duration)
-- `-WhatIf` dry-run mode
+- `-WhatIf` dry-run mode (logs resolved actions without connecting to remote hosts)
 - Confirmation prompts for destructive actions (skip with `-Force`)
 - Credential rotation with secure encrypted output (never in playbook)
 - Pre-action state capture for rollback reference
-
-### Optional: Web UI
-
-```bash
-pip install flask flask-sqlalchemy psycopg2
-python webserver.py
-```
+- Tanium mass password rotation via `response/Invoke-TaniumPasswordReset.ps1` (Windows & Linux), with minified payloads generated on demand via `utils/minify.ps1` and `utils/minify-linux.ps1` (outputs are `.gitignore`d)
 
 ## AD Enumeration
 
-`ad_query.ps1` enumerates Active Directory users and computers with group memberships via LDAP.
+`utils/ad_query.ps1` enumerates Active Directory users and computers with group memberships via LDAP.
 
 ## Database Schema
 
-The database uses a **serial ID schema** where `systemsnapshots` has an auto-incrementing `snapshotid` primary key. All child tables reference snapshots via a `snapshotid` foreign key. Table definitions are driven by `table_definitions.json` and auto-created by `import-to-psql.ps1`.
+The database uses a **serial ID schema** where `systemsnapshots` has an auto-incrementing `snapshotid` primary key. All child tables reference snapshots via a `snapshotid` foreign key with `ON DELETE CASCADE`.
+
+**Single source of truth:** `db/table_definitions.json` is the canonical schema definition. `db/publicddl.sql` is deterministically generated from it via `db/Generate-Schema.ps1`:
+
+```powershell
+# Regenerate db/publicddl.sql after editing db/table_definitions.json
+.\db\Generate-Schema.ps1
+
+# Verify zero schema drift (exits non-zero if out of sync)
+.\db\Generate-Schema.ps1 -Check
+```
 
 **Relational tables** (flat/tabular data imported to PostgreSQL):
-`computerinfo`, `diskvolumes`, `netadapters`, `ipaddresses`, `dnsservers`, `dnssearchsuffixes`, `arpcache`, `routes`, `tcpconnections`, `udpconnections`, `processes`, `users`, `groups`, `members`, `shares`, `autorunsc`, `userexecutables`, `securityproducts`, `edrservices`, `firewallrules`, `loggedonusers`, `installedapps`, `scheduledtasks`, `thirdpartyservices`, `thirdpartydrivers`, `namedpipes`, `certificates`, `installedhotfixes`, `mappeddrives`, `servicebinaryacls`, `namedpipeacls`
+All 111 snapshot tables in `db/table_definitions.json` plus `systemsnapshots`, `fileinventory`, and `unique_autorunsc_signer_path_cmdline`.
 
-**JSON-only fields** (complex/nested data stored in snapshot JSON, not normalized):
-Registry snapshot, GPOs (XML), AppLocker policy (XML), ASR rules, security options, audit policies, Defender status, environment variables, recent events, DPAPI keys, PS history, credential guard status, Sysmon config, cloud environment, file inventory, and more.
-
-## File Reference
+## Directory Layout & File Reference
 
 | File | Purpose |
 |---|---|
-| **Core Pipeline — Windows** | |
-| `collect-snapshots.ps1` | Collect system snapshots from Windows hosts via PSRemoting |
-| `import-to-psql.ps1` | Import JSON snapshots into PostgreSQL |
-| `config.json` | Database connection and Npgsql path configuration |
-| `table_definitions.json` | Table column definitions for auto-creating DB schema |
-| **Core Pipeline — Linux** | |
-| `linux-collector.py` | Python agent that collects Linux system state (piped via SSH) |
-| `collect-snapshots-linux.sh` | Bash orchestrator for parallel SSH collection |
-| **Inventory & Credentials** | |
-| `Invoke-Inventory.ps1` | Shared PowerShell module for inventory loading + credential resolution |
-| `inventory-sample.yml` | Annotated sample inventory with credentials, groups, hosts |
-| `inventory.yml` / `inventory.sops.yml` | Your inventory file (plaintext or SOPS-encrypted) |
-| `targetHosts.txt` | Legacy host list (fallback if no inventory.yml) |
-| **Response Toolkit** | |
-| `respond.ps1` | YAML-playbook-driven response framework (Windows + Linux) |
-| `playbook-sample.yml` | Annotated sample playbook covering all action types |
-| **Legacy Response** | |
-| `clear.ps1` | Original CSV-driven response script |
-| `clear.csv` | CSV-driven list of remediation actions |
-| **Analysis** | |
-| `analyze-snapshots.py` | Offline PEASS-ng-style security analyzer (reads JSON snapshots) |
-| `sql.sql` | Autorun frequency analysis query |
-| `WITH.sql` | Snapshot diff query — new/removed autoruns |
-| `CREATE VIEW system_snapshots_view AS.sql` | Latest snapshot per system |
-| `schema-migration.sql` | Migration & maintenance SQL |
-| **Schema** | |
-| `publicddl.sql` | Reference DDL for the database schema |
-| **Setup / Utilities** | |
-| `ad_query.ps1` | AD user/computer enumeration with group membership |
-| `dns_enumeration.ps1` | DNS enumeration utility |
-| `powershell-scriptblock-logging.ps1` | Enable PowerShell ScriptBlock logging |
-| `procs_only.ps1` | Quick single-host process snapshot |
-| `webserver.py` | Flask web UI for browsing snapshot data |
+| **`collectors/`** | |
+| `collectors/collect-snapshots.ps1` | Parallel Windows (PSRemoting/SSH) & Linux (SSH) snapshot orchestrator |
+| `collectors/windows-collector.ps1` | Self-contained Windows collector with embedded 19-category autoruns & MFT scan |
+| `collectors/linux-collector.py` | Python agent that collects Linux system state (piped via SSH) |
+| `collectors/collect-snapshots-linux.sh` | Bash orchestrator for parallel Linux SSH collection |
+| `collectors/ssh-collect.py` | Unified SSH collector for Linux and Windows targets (env/stdin password, no CLI argv) |
+| `collectors/Invoke-Inventory.ps1` | Shared PowerShell module for inventory loading + credential resolution |
+| **`response/`** | |
+| `response/respond.ps1` | YAML-playbook-driven response framework with Autoruns-parity persistence removal |
+| `response/Invoke-TaniumPasswordReset.ps1` | Parameterized Tanium password-reset dispatcher (Windows & Linux) |
+| `response/Reset-LocalWinPasswords.ps1` | Local Windows account password rotation payload |
+| `response/Reset-LocalLinuxPasswords.sh` | Local Linux account password rotation payload |
+| `response/Get-GeneratedPassword.ps1` | Deterministic password derivation helper |
+| **`db/`** | |
+| `db/table_definitions.json` | Canonical PostgreSQL schema source of truth |
+| `db/Generate-Schema.ps1` | Deterministic `db/publicddl.sql` generator and `-Check` drift verifier |
+| `db/publicddl.sql` | Generated PostgreSQL DDL (do not edit manually) |
+| `db/import-to-psql.ps1` | Import JSON snapshots and bulk file inventory CSVs into PostgreSQL |
+| `db/migrate-add-cascade.sql` | Idempotent migration adding `ON DELETE CASCADE` to legacy snapshot FKs |
+| `db/schema-migration.sql` | Maintenance & snapshot purge SQL |
+| `db/view-latest-snapshots.sql` | Latest snapshot per system view |
+| `db/query-autorun-diff.sql` | Snapshot diff query — new/removed autoruns |
+| `db/query-autorun-frequency.sql` | Autorun frequency analysis query |
+| **`analysis/`** | |
+| `analysis/analyze-snapshots.py` | Offline PEASS-ng-style security analyzer (reads JSON snapshots) |
+| `analysis/analyze-fileinventory.py` | Offline file inventory analyzer |
+| `analysis/analyze-schema-compat.py` | Windows/Linux snapshot schema compatibility checker |
+| **`tests/`** | |
+| `tests/test-local-collection.ps1` | Local snapshot / `-AutorunsOnly` test runner |
+| `tests/test-embedded-autoruns.ps1` | Embedded autoruns validation and optional binary comparison |
+| `tests/test-respond-persistence.ps1` | Safe isolated `-WhatIf` & temp-file/HKCU persistence removal tests |
+| `tests/test-mft-diag.ps1` | NTFS MFT diagnostic test |
+| `tests/run-test.ps1` | Wrapper to run `collectors/windows-collector.ps1` locally |
+| **`examples/`** | |
+| `examples/playbook-sample.yml` | Annotated sample response playbook |
+| `examples/inventory-sample.yml` | Annotated sample inventory with credentials, groups, hosts |
+| `examples/targetHosts.txt` | Sample legacy host list |
+| **`utils/`** | |
+| `utils/minify.ps1` | PowerShell minifier (generates `.gitignore`d `tanium-mini.ps1`) |
+| `utils/minify-linux.ps1` | Linux payload base64 wrapper (generates `.gitignore`d `tanium-mini-linux.sh`) |
+| `utils/ad_query.ps1` | AD user/computer enumeration with group membership |
+| `utils/dns_enumeration.ps1` | DNS enumeration utility |
+| `utils/powershell-scriptblock-logging.ps1` | Enable PowerShell ScriptBlock logging |
+| `utils/procs_only.ps1` | Quick single-host process snapshot |
+| `utils/trusted-host-setup.ps1` | Configure WinRM TrustedHosts and test connectivity |

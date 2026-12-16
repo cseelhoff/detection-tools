@@ -2,11 +2,11 @@
 # Sample Response Playbook
 # ============================================================================
 # Usage:
-#   .\respond.ps1 -PlaybookPath .\playbook-sample.yml
-#   .\respond.ps1 -PlaybookPath .\playbook-sample.yml -WhatIf      # dry run
-#   .\respond.ps1 -PlaybookPath .\playbook-sample.yml -Force        # skip confirmations
+#   .\response\respond.ps1 -PlaybookPath .\examples\playbook-sample.yml
+#   .\response\respond.ps1 -PlaybookPath .\examples\playbook-sample.yml -WhatIf  # dry run
+#   .\response\respond.ps1 -PlaybookPath .\examples\playbook-sample.yml -Force   # skip confirmations
 #
-# Credentials are prompted at runtime — never stored in this file.
+# Credentials are prompted at runtime -- never stored in this file.
 # Rotated passwords are saved to an encrypted file separate from this playbook.
 # ============================================================================
 
@@ -97,21 +97,51 @@ hosts:
       - action: isolate-host               # Full network isolation (allow only management)
         target: "10.0.0.0/24"             # Management subnet
 
-  # ---------- Windows host: persistence removal ----------
+  # ---------- Windows host: Autoruns-parity persistence disable & removal ----------
   - host: workstation2.example.local
     credential: domain-admin
     platform: windows
     actions:
+      # Reversible Autoruns-style disable (moves to sibling \AutorunsDisabled or disables task/service)
+      - action: disable-persistence
+        target: "HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run"
+        params:
+          type: registry-value
+          value_name: "SuspiciousUpdater"
+      - action: disable-persistence
+        target: "C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\StartUp\\evil.lnk"
+        params:
+          type: startup-file
+      - action: disable-scheduled-task
+        target: "\\Microsoft\\Windows\\Maintenance\\SuspiciousTask"
       - action: disable-service
         target: "MaliciousService"
         params:
           stop: "true"
+
+      # Permanent persistence removal (captures pre-state in JSONL audit log)
+      - action: delete-service
+        target: "MaliciousDriver"
       - action: delete-scheduled-task
         target: "EvilTask"
-      - action: registry-delete            # Remove a Run key entry
+      - action: registry-delete            # Remove a Run key value
         target: "HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run"
         params:
           value_name: "Backdoor"
+      - action: remove-registry-token      # Strip one token from Winlogon/LSA/AppInit_DLLs
+        target: "HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon"
+        params:
+          value_name: "Userinit"
+          token: "C:\\Windows\\Temp\\evil.exe"
+          delimiter: ","
+      - action: remove-persistence         # IFEO Debugger hijack removal
+        target: "sethc.exe"
+        params:
+          type: ifeo-debugger
+      - action: remove-wmi-subscription    # Remove WMI EventFilter/Consumer/Binding
+        target: "EvilWmiConsumer"
+        params:
+          remove_filter: "true"
       - action: delete-file
         target: "C:\\Windows\\Temp\\payload.exe"
 

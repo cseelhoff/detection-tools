@@ -1,12 +1,12 @@
 <#
 .SYNOPSIS
-    Local-only test — runs the snapshot collection logic directly on this machine
+    Local-only test -- runs the snapshot collection logic directly on this machine
     without PSRemoting. Outputs system-info_localhost.json.
 .DESCRIPTION
-    Extracts and executes the same data collection code from collect-snapshots.ps1
+    Extracts and executes the same data collection code from collectors/collect-snapshots.ps1
     but runs it locally. Useful for testing/development.
 .EXAMPLE
-    .\test-local-collection.ps1
+    .\tests\test-local-collection.ps1
 #>
 param(
     [switch]$AutorunsOnly,
@@ -15,7 +15,7 @@ param(
 
 $parseErrors = $null
 $collectorAst = [System.Management.Automation.Language.Parser]::ParseFile(
-    (Join-Path $PSScriptRoot 'windows-collector.ps1'), [ref]$null, [ref]$parseErrors)
+    (Join-Path (Split-Path -Parent $PSScriptRoot) 'collectors\windows-collector.ps1'), [ref]$null, [ref]$parseErrors)
 if ($parseErrors) { throw "Cannot parse collector: $parseErrors" }
 $scanner = $collectorAst.Find({
     param($node)
@@ -232,5 +232,5 @@ Write-Host " Output:    $outputFile ($fileSize KB)" -ForegroundColor White
 Write-Host " Fields:    $($snapshot.PSObject.Properties.Count)" -ForegroundColor White
 Write-Host "=========================================" -ForegroundColor Green
 Write-Host ""
-Write-Host "To analyze: python analyze-snapshots.py $outputFile" -ForegroundColor Cyan
+Write-Host "To analyze: python analysis/analyze-snapshots.py $outputFile" -ForegroundColor Cyan
 Write-Host ""

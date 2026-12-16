@@ -26,7 +26,7 @@ $searcher.PropertiesToLoad.AddRange(@(
     "userPrincipalName",
     "enabled",
     "lastLogonTimestamp",
-    "memberOf"          # ← This gives us the list of groups
+    "memberOf"          # <- This gives us the list of groups
 ))
 
 Write-Output "Querying AD with explicit credentials...`n"

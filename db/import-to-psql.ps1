@@ -1,7 +1,26 @@
-# import-to-psql.ps1 — Import JSON snapshots into PostgreSQL
-$targetHosts = (Get-Content -Path '.\targetHosts.txt' -Raw).Split([Environment]::NewLine, [StringSplitOptions]::RemoveEmptyEntries) | Where-Object { $_ -and $_ -notmatch '^\s*#' }
+# import-to-psql.ps1 -- Import JSON snapshots into PostgreSQL
+param(
+    [string]$TargetHostsPath = '',
+    [string]$ConfigPath = '.\config.json',
+    [string]$TableDefinitionsPath = (Join-Path $PSScriptRoot 'table_definitions.json'),
+    [string]$SnapshotDir = '.'
+)
 
-$config = Get-Content .\config.json | ConvertFrom-Json
+if (-not $TargetHostsPath) {
+    $candidates = @(
+        '.\targetHosts.txt',
+        (Join-Path (Split-Path -Parent $PSScriptRoot) 'examples\targetHosts.txt')
+    )
+    $TargetHostsPath = $candidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+    if (-not $TargetHostsPath) {
+        Write-Host "targetHosts.txt not found. Pass -TargetHostsPath."
+        exit 1
+    }
+}
+
+$targetHosts = (Get-Content -Path $TargetHostsPath -Raw).Split([Environment]::NewLine, [StringSplitOptions]::RemoveEmptyEntries) | Where-Object { $_ -and $_ -notmatch '^\s*#' }
+
+$config = Get-Content $ConfigPath | ConvertFrom-Json
 $npgsqlPath = $config.npgsqlPath
 if (Test-Path $npgsqlPath) {
     Add-Type -Path $npgsqlPath
@@ -186,9 +205,45 @@ function InsertDataIntoTable($tableName, $tableColumns, $tableData, $snapshotID)
     }
 }
 
+function Initialize-FileInventoryTable {
+    $createCmd = $connection.CreateCommand()
+    try {
+        $createCmd.CommandText = @"
+CREATE TABLE IF NOT EXISTS public.fileinventory (
+    id BIGSERIAL PRIMARY KEY,
+    snapshotid INTEGER REFERENCES public.systemsnapshots(snapshotid) ON DELETE CASCADE,
+    fullpath TEXT,
+    filename VARCHAR(512),
+    fileattributes INTEGER,
+    filesize BIGINT DEFAULT 0
+)
+"@
+        $null = $createCmd.ExecuteNonQuery()
+        $createCmd.CommandText = "CREATE INDEX IF NOT EXISTS idx_fileinventory_snap ON public.fileinventory(snapshotid)"
+        $null = $createCmd.ExecuteNonQuery()
+        $createCmd.CommandText = "CREATE INDEX IF NOT EXISTS idx_fileinventory_name ON public.fileinventory(filename)"
+        $null = $createCmd.ExecuteNonQuery()
+    } catch {
+        Write-Host "  Error creating fileinventory table: $_" -ForegroundColor Red
+    } finally {
+        $createCmd.Dispose()
+    }
+}
+
+function Clear-FileInventorySnapshot {
+    param([int]$SnapshotId)
+    $delCmd = $connection.CreateCommand()
+    try {
+        $delCmd.CommandText = "DELETE FROM public.fileinventory WHERE snapshotid = @sid"
+        $null = $delCmd.Parameters.AddWithValue("@sid", $SnapshotId)
+        $deleted = $delCmd.ExecuteNonQuery()
+        if ($deleted -gt 0) { Write-Host "  cleared $deleted existing file inventory rows" }
+    } catch {} finally { $delCmd.Dispose() }
+}
+
 CheckAndCreateSnapshotTable
 
-$jsonTables = Get-Content .\table_definitions.json | ConvertFrom-Json
+$jsonTables = Get-Content $TableDefinitionsPath | ConvertFrom-Json
 foreach ($table in $jsonTables) {
     $tableName = $table.name
     $tableColumns = $table.columns
@@ -205,7 +260,7 @@ foreach ($table in $jsonTables) {
 $resultIndex = 0
 foreach ($targetHost in $targetHosts) {
     write-host "importing host data: $targetHost"
-    $result = Get-Content ".\system-info_$($targetHost).json" -Raw -Encoding UTF8 | ConvertFrom-Json
+    $result = Get-Content (Join-Path $SnapshotDir "system-info_$($targetHost).json") -Raw -Encoding UTF8 | ConvertFrom-Json
     $systemUUID = $result.SystemUUID
     $snapshotTime = $result.SnapshotTime
     $snapshotResult = InsertDataIntoSnapshotsTable $systemUUID $snapshotTime
@@ -223,7 +278,7 @@ foreach ($targetHost in $targetHosts) {
 
         # ---- Normalize Linux ComputerInfo to match Windows column names ----
         if ($tableName -eq 'ComputerInfo' -and $null -ne $tableData) {
-            # If it has 'Hostname' but not 'CsName', it's Linux format — remap
+            # If it has 'Hostname' but not 'CsName', it's Linux format -- remap
             if ($null -ne $tableData.Hostname -and $null -eq $tableData.CsName) {
                 $tableData = @([PSCustomObject]@{
                     CsName           = $tableData.Hostname
@@ -414,7 +469,7 @@ foreach ($targetHost in $targetHosts) {
             $tableData = $flatRows
         }
         elseif ($tableName -eq 'PSHistory' -and $null -ne $tableData) {
-            # PSHistory is [{ User, Path, Size, Lines:[] }] — join Lines into text
+            # PSHistory is [{ User, Path, Size, Lines:[] }] -- join Lines into text
             $flatRows = New-Object System.Collections.ArrayList
             foreach ($entry in $tableData) {
                 $lines = if ($entry.Lines -is [array]) { $entry.Lines -join "`n" } else { $entry.Lines }
@@ -467,7 +522,7 @@ foreach ($targetHost in $targetHosts) {
             })
         }
         elseif ($tableName -eq 'AppLockerPolicy' -and $null -ne $result.AppLockerPolicy) {
-            # AppLockerPolicy is a raw XML string — wrap in a single-row object
+            # AppLockerPolicy is a raw XML string -- wrap in a single-row object
             $tableData = @([PSCustomObject]@{
                 PolicyXml = $result.AppLockerPolicy
             })
@@ -685,8 +740,8 @@ foreach ($targetHost in $targetHosts) {
             }
         }
         elseif ($tableName -eq 'FirewallRules' -and $null -ne $tableData -and $tableData -is [PSCustomObject] -and -not ($tableData | Get-Member -Name 'Name' -MemberType NoteProperty)) {
-            # Linux FirewallRules is {iptables:str, nftables:str, ...} — flatten to SnapshotMetadata-style rows
-            # Skip — the Windows array format is handled by the generic path; store Linux as metadata
+            # Linux FirewallRules is {iptables:str, nftables:str, ...} -- flatten to SnapshotMetadata-style rows
+            # Skip -- the Windows array format is handled by the generic path; store Linux as metadata
             $flatRows = New-Object System.Collections.ArrayList
             foreach ($prop in $tableData.PSObject.Properties) {
                 $null = $flatRows.Add([PSCustomObject]@{
@@ -705,42 +760,11 @@ foreach ($targetHost in $targetHosts) {
     # ---- Import MFT File Inventory CSV via COPY (bulk load) ----
     # Resolve hostname for CSV filename (. / localhost -> COMPUTERNAME)
     $csvHostName = if ($targetHost -in @('.', 'localhost', '127.0.0.1')) { $env:COMPUTERNAME } else { $targetHost }
-    $csvPath = ".\file-inventory_$($csvHostName).csv"
+    $csvPath = Join-Path $SnapshotDir "file-inventory_$($csvHostName).csv"
     if (Test-Path $csvPath) {
         Write-Host "importing MFT file inventory: $csvPath"
-        # Create table if not exists
-        $createCmd = $connection.CreateCommand()
-        try {
-            $createCmd.CommandText = @"
-CREATE TABLE IF NOT EXISTS public.fileinventory (
-    id BIGSERIAL PRIMARY KEY,
-    snapshotid INTEGER REFERENCES public.systemsnapshots(snapshotid) ON DELETE CASCADE,
-    fullpath TEXT,
-    filename VARCHAR(512),
-    fileattributes INTEGER,
-    filesize BIGINT DEFAULT 0
-)
-"@
-            $null = $createCmd.ExecuteNonQuery()
-            # Create index for path lookups
-            $createCmd.CommandText = "CREATE INDEX IF NOT EXISTS idx_fileinventory_snap ON public.fileinventory(snapshotid)"
-            $null = $createCmd.ExecuteNonQuery()
-            $createCmd.CommandText = "CREATE INDEX IF NOT EXISTS idx_fileinventory_name ON public.fileinventory(filename)"
-            $null = $createCmd.ExecuteNonQuery()
-        } catch {
-            Write-Host "  Error creating fileinventory table: $_" -ForegroundColor Red
-        } finally {
-            $createCmd.Dispose()
-        }
-
-        # Delete existing rows for this snapshot
-        $delCmd = $connection.CreateCommand()
-        try {
-            $delCmd.CommandText = "DELETE FROM public.fileinventory WHERE snapshotid = @sid"
-            $null = $delCmd.Parameters.AddWithValue("@sid", $snapshotID)
-            $deleted = $delCmd.ExecuteNonQuery()
-            if ($deleted -gt 0) { Write-Host "  cleared $deleted existing file inventory rows" }
-        } catch {} finally { $delCmd.Dispose() }
+        Initialize-FileInventoryTable
+        Clear-FileInventorySnapshot -SnapshotId $snapshotID
 
         # Bulk load via COPY FROM STDIN
         $sw = [System.Diagnostics.Stopwatch]::StartNew()
@@ -786,34 +810,8 @@ CREATE TABLE IF NOT EXISTS public.fileinventory (
     # ---- Import Linux FileInventory from JSON (if no CSV but JSON has data) ----
     if (-not (Test-Path $csvPath) -and $null -ne $result.FileInventory -and @($result.FileInventory).Count -gt 0) {
         Write-Host "importing Linux file inventory from JSON: $(@($result.FileInventory).Count) entries"
-        # Ensure table exists
-        $createCmd = $connection.CreateCommand()
-        try {
-            $createCmd.CommandText = @"
-CREATE TABLE IF NOT EXISTS public.fileinventory (
-    id BIGSERIAL PRIMARY KEY,
-    snapshotid INTEGER REFERENCES public.systemsnapshots(snapshotid) ON DELETE CASCADE,
-    fullpath TEXT,
-    filename VARCHAR(512),
-    fileattributes INTEGER,
-    filesize BIGINT DEFAULT 0
-)
-"@
-            $null = $createCmd.ExecuteNonQuery()
-            $createCmd.CommandText = "CREATE INDEX IF NOT EXISTS idx_fileinventory_snap ON public.fileinventory(snapshotid)"
-            $null = $createCmd.ExecuteNonQuery()
-            $createCmd.CommandText = "CREATE INDEX IF NOT EXISTS idx_fileinventory_name ON public.fileinventory(filename)"
-            $null = $createCmd.ExecuteNonQuery()
-        } catch {} finally { $createCmd.Dispose() }
-
-        # Delete existing
-        $delCmd = $connection.CreateCommand()
-        try {
-            $delCmd.CommandText = "DELETE FROM public.fileinventory WHERE snapshotid = @sid"
-            $null = $delCmd.Parameters.AddWithValue("@sid", $snapshotID)
-            $deleted = $delCmd.ExecuteNonQuery()
-            if ($deleted -gt 0) { Write-Host "  cleared $deleted existing file inventory rows" }
-        } catch {} finally { $delCmd.Dispose() }
+        Initialize-FileInventoryTable
+        Clear-FileInventorySnapshot -SnapshotId $snapshotID
 
         # Bulk load via COPY
         $sw = [System.Diagnostics.Stopwatch]::StartNew()

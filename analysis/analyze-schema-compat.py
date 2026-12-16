@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
 """Analyze schema compatibility between Windows and Linux snapshot data."""
 import json
+import os
+
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+_TABLES_PATH = os.path.join(_SCRIPT_DIR, '..', 'db', 'table_definitions.json')
 
 w = json.load(open('system-info_192.0.2.10.json', encoding='utf-8-sig'))
 l = json.load(open('system-info_198.51.100.10.json'))
-tables = json.load(open('table_definitions.json'))
+tables = json.load(open(_TABLES_PATH))
 
 print('TABLE COMPATIBILITY ANALYSIS')
 print('=' * 80)

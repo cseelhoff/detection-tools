@@ -1,4 +1,5 @@
 *.json
+!db/table_definitions.json
 *.exe
 __pycache__/
 age-key.txt
@@ -7,4 +8,9 @@ inventory.yml
 *.zip
 *.err
 *.log
+tanium-mini.ps1
+tanium-mini-linux.sh
+ShortVersion-Reset-LocalWinPasswords.ps1
+respond-audit-*.jsonl
+rotated-creds-*.xml
 

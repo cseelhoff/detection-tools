@@ -1,6 +1,6 @@
 param(
-    [string]$InputFile  = '.\Reset-LocalWinPasswords.ps1',
-    [string]$OutputFile = '.\ShortVersion-Reset-LocalWinPasswords.ps1'
+    [string]$InputFile  = (Join-Path (Split-Path -Parent $PSScriptRoot) 'response\Reset-LocalWinPasswords.ps1'),
+    [string]$OutputFile = (Join-Path (Split-Path -Parent $PSScriptRoot) 'tanium-mini.ps1')
 )
 
 $ErrorActionPreference = 'Stop'

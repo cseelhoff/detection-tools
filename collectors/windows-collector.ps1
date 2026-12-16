@@ -1707,7 +1707,7 @@ while (depth < 512)
     string name;
     if (!dirNames.TryGetValue(current, out name))
     {
-        // Unknown FRN — probably orphaned or system metadata; use root
+        // Unknown FRN -- probably orphaned or system metadata; use root
         parts.Add(rootPath);
         break;
     }
@@ -1723,7 +1723,7 @@ while (depth < 512)
     depth++;
 }
 
-// parts is [child, ..., parent, root] — reverse to get path order
+// parts is [child, ..., parent, root] -- reverse to get path order
 parts.Reverse();
 string path = string.Join("\\", parts);
 cache[frn] = path;

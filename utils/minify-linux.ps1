@@ -1,6 +1,6 @@
 param(
-    [string]$InputFile  = '.\Reset-LocalLinuxPasswords.sh',
-    [string]$OutputFile = '.\tanium-mini-linux.sh'
+    [string]$InputFile  = (Join-Path (Split-Path -Parent $PSScriptRoot) 'response\Reset-LocalLinuxPasswords.sh'),
+    [string]$OutputFile = (Join-Path (Split-Path -Parent $PSScriptRoot) 'tanium-mini-linux.sh')
 )
 
 # Normalize line endings to LF so the decoded payload runs cleanly on Linux
