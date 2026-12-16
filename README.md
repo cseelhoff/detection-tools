@@ -338,7 +338,8 @@ Hosts without stored credentials are prompted interactively with the option to s
 
 `Invoke-EmbeddedAutoruns` is self-contained in `windows-collector.ps1`, so standalone,
 SSH-uploaded, and minified collectors need no companion module. `collect-snapshots.ps1`
-extracts that same function and passes its source through jobs and PSRemoting.
+invokes `windows-collector.ps1` directly (locally or via `Invoke-Command -FilePath`
+over PSRemoting).
 The scanner covers all 19 reference categories in system-wide then per-profile passes.
 Loaded user hives are read directly; unloaded profiles are opened with read-only
 `RegLoadAppKey` handles, never mounted globally. Access failures are reported, not

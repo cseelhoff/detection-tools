@@ -9,8 +9,13 @@
     powershell.exe -ExecutionPolicy Bypass -File windows-collector.ps1 -OutputDir C:\Temp
 #>
 param(
-    [string]$OutputDir = $env:TEMP
+    [string]$OutputDir = $env:TEMP,
+    [bool]$ReturnObject = $false
 )
+
+if ([string]::IsNullOrWhiteSpace($OutputDir)) {
+    $OutputDir = $env:TEMP
+}
 
 function Invoke-EmbeddedAutoruns {
     [CmdletBinding()]
@@ -1041,7 +1046,9 @@ namespace EmbeddedAutoruns {
 
 $ErrorActionPreference = 'Continue'
 Write-Host "Windows Collector starting on $($env:COMPUTERNAME)..."
-Write-Host "Output directory: $OutputDir"
+if (-not $ReturnObject) {
+    Write-Host "Output directory: $OutputDir"
+}
 $snapshot = & {
 $systemUUID = Get-WmiObject -Class Win32_ComputerSystemProduct | Select-Object -ExpandProperty UUID
 #write-host 'compinfo'
@@ -1583,6 +1590,26 @@ finally
     CloseHandle(hVolume);
 }
 
+// Phase 2: Resolve directory paths and write CSV
+// Allowlist: only security-relevant extensions
+var allowedExtensions = new HashSet<string>(StringComparer.OrdinalIgnoreCase) {
+    ".exe", ".dll", ".sys", ".drv", ".ocx", ".scr", ".cpl", ".com", ".pif",
+    ".ps1", ".psm1", ".psd1", ".bat", ".cmd", ".vbs", ".vbe", ".js", ".jse",
+    ".wsh", ".wsf", ".hta", ".sct", ".py", ".sh", ".rb", ".pl",
+    ".xml", ".json", ".yml", ".yaml", ".conf", ".cfg", ".ini", ".inf", ".reg",
+    ".toml", ".env",
+    ".msi", ".msp", ".mst", ".cab",
+    ".log", ".evtx", ".etl",
+    ".lnk", ".url",
+    ".jar", ".class", ".war",
+    ".task", ".job",
+};
+// Directories to skip entirely
+var excludedDirNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase) {
+    "WinSxS", "servicing", "Installer", "SoftwareDistribution",
+    "assembly", "catroot", "catroot2",
+};
+
 var pathCache = new Dictionary<long, string>();
 string rootPath = volumeLetter + ":";
 
@@ -1599,9 +1626,23 @@ using (var writer = new StreamWriter(csvPath, false, System.Text.Encoding.UTF8))
         int dotIdx = fileName.LastIndexOf('.');
         if (dotIdx < 0) continue;
         string ext = fileName.Substring(dotIdx);
+        if (!allowedExtensions.Contains(ext)) continue;
 
         // Resolve full directory path
         string dirPath = ResolveDirPath(parentFrn, dirNames, dirParents, pathCache, rootPath);
+
+        // Exclude known Windows system directories
+        bool skip = false;
+        foreach (var exDir in excludedDirNames)
+        {
+            if (dirPath.IndexOf("\\" + exDir + "\\", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                dirPath.EndsWith("\\" + exDir, StringComparison.OrdinalIgnoreCase))
+            {
+                skip = true;
+                break;
+            }
+        }
+        if (skip) continue;
 
         string fullPath = dirPath + "\\" + fileName;
 
@@ -2465,6 +2506,11 @@ $dateTimeFinished = (Get-Date).ToString('o')
 }
 }
 
+if ($ReturnObject) {
+    $snapshot
+    return
+}
+
 # ---- Save JSON output ----
 Write-Host "Saving JSON..."
 $outPath = Join-Path $OutputDir "system-info.json"
@@ -2478,8 +2524,7 @@ function Save-SnapshotJson {
         if (-not $first) { $null = $sb.Append(',') }
         $first = $false
         $propName = $prop.Name -replace '"', '\"'
-        $null = $sb.Append("`
-`"$propName`": ")
+        $null = $sb.Append("`n`"$propName`": ")
         try {
             $json = $prop.Value | ConvertTo-Json -Depth 5 -Compress -WarningAction SilentlyContinue
             if ($null -eq $json) { $json = 'null' }
@@ -2488,8 +2533,7 @@ function Save-SnapshotJson {
             $null = $sb.Append('null')
         }
     }
-    $null = $sb.Append("`
-}")
+    $null = $sb.Append("`n}")
     [System.IO.File]::WriteAllText($FilePath, $sb.ToString(), [System.Text.Encoding]::UTF8)
 }
 
