@@ -4,9 +4,11 @@
 .DESCRIPTION
     Reads a YAML playbook defining hosts, credentials, and response actions.
     Dispatches actions via PSRemoting (Windows), local execution (localhost), or SSH (Linux).
-    Includes Autoruns-parity persistence disable and removal across registry keys/values,
-    delimited/multi-string registry entries, startup folders, scheduled tasks, services/drivers,
-    IFEO debuggers, and WMI event subscriptions.
+    Includes full Autoruns-parity persistence disable, enable/restore, and removal across
+    registry keys/values, delimited/multi-string registry tokens, startup folders,
+    StartupApproved entries, packaged-app StartupTasks, scheduled tasks, services/drivers
+    (with Start-type preservation), IFEO debuggers, WMI event subscriptions, and unloaded
+    user hives (NTUSER.DAT).
     Every action is logged to a JSON-lines audit file.
 .PARAMETER PlaybookPath
     Path to the YAML playbook file.
@@ -482,14 +484,204 @@ function Invoke-TargetScriptBlock {
 }
 
 # ============================================================================
-# Persistence Removal & Disable (Autoruns-parity)
+# Registry, NTUSER.DAT Hive, and Persistence Helpers
+# ============================================================================
+function ConvertTo-PSRegistryPath {
+    param([string]$RegPath)
+    if ($RegPath -match '^HKEY_LOCAL_MACHINE\\(.*)$') { return "HKLM:\$($Matches[1])" }
+    if ($RegPath -match '^HKEY_CURRENT_USER\\(.*)$') { return "HKCU:\$($Matches[1])" }
+    if ($RegPath -match '^HKEY_CLASSES_ROOT\\(.*)$') { return "Registry::HKEY_CLASSES_ROOT\$($Matches[1])" }
+    if ($RegPath -match '^HKEY_USERS\\(.*)$') { return "Registry::HKEY_USERS\$($Matches[1])" }
+    if ($RegPath -match '^HKLM\\(.*)$') { return "HKLM:\$($Matches[1])" }
+    if ($RegPath -match '^HKCU\\(.*)$') { return "HKCU:\$($Matches[1])" }
+    if ($RegPath -match '^HKCR\\(.*)$') { return "Registry::HKEY_CLASSES_ROOT\$($Matches[1])" }
+    if ($RegPath -match '^HKU\\(.*)$') { return "Registry::HKEY_USERS\$($Matches[1])" }
+    return $RegPath
+}
+
+function Resolve-NtuserPath {
+    param([hashtable]$Params)
+    if (-not $Params) { return $null }
+    if ($Params.ntuser_path) { return [string]$Params.ntuser_path }
+    if ($Params.user_profile) {
+        $prof = [string]$Params.user_profile
+        if ($prof -match '(?i)NTUSER\.DAT$') { return $prof }
+        if ($prof -match '^[A-Za-z]:\\' -or $prof -like '\\*') {
+            return (Join-Path $prof 'NTUSER.DAT')
+        }
+        return "C:\Users\$prof\NTUSER.DAT"
+    }
+    return $null
+}
+
+function Resolve-NtuserRegistryPath {
+    param(
+        [string]$RegPath,
+        [string]$MountName
+    )
+    $norm = ConvertTo-PSRegistryPath -RegPath $RegPath
+    if ($norm -match '^HKCU:\\(.*)$') {
+        return "Registry::HKEY_USERS\$MountName\$($Matches[1])"
+    }
+    if ($norm -eq 'HKCU:' -or $norm -eq 'HKCU:\') {
+        return "Registry::HKEY_USERS\$MountName"
+    }
+    throw "NTUSER.DAT hive targeting requires an HKCU registry path, got: '$RegPath'"
+}
+
+function Resolve-StartupApprovedTarget {
+    param([string]$Target, [hashtable]$Params)
+    if ($Target -match '^(HKLM|HKCU|HKCR|HKU|HKEY_LOCAL_MACHINE|HKEY_CURRENT_USER|HKEY_CLASSES_ROOT|HKEY_USERS)[:\\]') {
+        $valName = if ($Params -and $Params.value_name) { [string]$Params.value_name } else { '' }
+        if (-not $valName) { throw "startup-approved with a registry key target requires params.value_name" }
+        return @{ KeyPath = $Target; ValueName = $valName }
+    }
+    $scope = if ($Params -and $Params.scope) { [string]$Params.scope } else { 'Run' }
+    if ($scope -notin @('Run', 'Run32', 'StartupFolder')) {
+        throw "Invalid startup-approved scope '$scope'. Expected Run, Run32, or StartupFolder."
+    }
+    $hive = if ($Params -and $Params.hive) { ([string]$Params.hive).ToUpperInvariant() } else { 'HKCU' }
+    if ($hive -notin @('HKCU', 'HKLM')) {
+        throw "Invalid startup-approved hive '$hive'. Expected HKCU or HKLM."
+    }
+    $valName = if ($Params -and $Params.value_name) { [string]$Params.value_name } else { $Target }
+    return @{
+        KeyPath   = "${hive}:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\$scope"
+        ValueName = $valName
+    }
+}
+
+function Get-StartupApprovedBytes {
+    param(
+        [ValidateSet('Enabled', 'Disabled')]
+        [string]$State,
+        [long]$FileTimeUtc = -1
+    )
+    if ($State -eq 'Enabled') {
+        return [byte[]]@(0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00)
+    }
+    $ft = if ($FileTimeUtc -ge 0) { $FileTimeUtc } else { [DateTime]::UtcNow.ToFileTimeUtc() }
+    $ftBytes = [BitConverter]::GetBytes([int64]$ft)
+    $bytes = New-Object byte[] 12
+    $bytes[0] = 0x03
+    $bytes[1] = 0x00
+    $bytes[2] = 0x00
+    $bytes[3] = 0x00
+    [Array]::Copy($ftBytes, 0, $bytes, 4, 8)
+    return $bytes
+}
+
+function Resolve-PackagedAppTarget {
+    param([string]$Target, [hashtable]$Params)
+    if ($Target -match '^(HKCU|HKU|HKEY_CURRENT_USER|HKEY_USERS)[:\\]') {
+        return $Target
+    }
+    $base = 'HKCU:\Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\SystemAppData'
+    if ($Params -and $Params.task_id) {
+        return "$base\$Target\$($Params.task_id)"
+    }
+    if ($Target -match '^[^\\]+\\[^\\]+$') {
+        return "$base\$Target"
+    }
+    throw "packaged-app target must be a SystemAppData registry path, '<PackageFamilyName>\<TaskId>', or '<PackageFamilyName>' with params.task_id"
+}
+
+function ConvertTo-ServiceStartCode {
+    param([string]$StartType)
+    switch ($StartType.Trim().ToLowerInvariant()) {
+        '0'         { return 0 }
+        'boot'      { return 0 }
+        '1'         { return 1 }
+        'system'    { return 1 }
+        '2'         { return 2 }
+        'auto'      { return 2 }
+        'automatic' { return 2 }
+        '3'         { return 3 }
+        'manual'    { return 3 }
+        'demand'    { return 3 }
+        '4'         { return 4 }
+        'disabled'  { return 4 }
+        default     { throw "Invalid service start_type '$StartType'. Expected Boot(0), System(1), Automatic(2), Manual(3), or Disabled(4)." }
+    }
+}
+
+# Self-contained helper code injected into local or remote ScriptBlocks so
+# registry normalization and NTUSER.DAT mount/unmount work over PSSessions.
+$script:RemoteRegistryHelperCode = @'
+function ConvertTo-PSRegistryPath {
+    param([string]$RegPath)
+    if ($RegPath -match '^HKEY_LOCAL_MACHINE\\(.*)$') { return "HKLM:\$($Matches[1])" }
+    if ($RegPath -match '^HKEY_CURRENT_USER\\(.*)$') { return "HKCU:\$($Matches[1])" }
+    if ($RegPath -match '^HKEY_CLASSES_ROOT\\(.*)$') { return "Registry::HKEY_CLASSES_ROOT\$($Matches[1])" }
+    if ($RegPath -match '^HKEY_USERS\\(.*)$') { return "Registry::HKEY_USERS\$($Matches[1])" }
+    if ($RegPath -match '^HKLM\\(.*)$') { return "HKLM:\$($Matches[1])" }
+    if ($RegPath -match '^HKCU\\(.*)$') { return "HKCU:\$($Matches[1])" }
+    if ($RegPath -match '^HKCR\\(.*)$') { return "Registry::HKEY_CLASSES_ROOT\$($Matches[1])" }
+    if ($RegPath -match '^HKU\\(.*)$') { return "Registry::HKEY_USERS\$($Matches[1])" }
+    return $RegPath
+}
+
+function Invoke-WithNtuserHive {
+    param(
+        [string]$RegPath,
+        [string]$NtuserPath,
+        [scriptblock]$Action
+    )
+    $normPath = ConvertTo-PSRegistryPath -RegPath $RegPath
+    if (-not $NtuserPath) {
+        return (& $Action $normPath)
+    }
+    if (-not (Test-Path -LiteralPath $NtuserPath)) {
+        throw "NTUSER.DAT hive file not found: $NtuserPath"
+    }
+    if ($normPath -match '^HKCU:\\(.*)$') {
+        $subPath = $Matches[1]
+    } elseif ($normPath -eq 'HKCU:' -or $normPath -eq 'HKCU:\') {
+        $subPath = ''
+    } else {
+        throw "NTUSER.DAT hive targeting requires an HKCU registry path, got: '$RegPath'"
+    }
+    $mountName = "IR_Temp_$([guid]::NewGuid().ToString('N').Substring(0, 12))"
+    $loadOut = & reg.exe load "HKU\$mountName" "$NtuserPath" 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        throw "reg.exe load failed for '$NtuserPath' (exit $LASTEXITCODE): $($loadOut -join ' ')"
+    }
+    $mountedPath = if ($subPath) { "Registry::HKEY_USERS\$mountName\$subPath" } else { "Registry::HKEY_USERS\$mountName" }
+    try {
+        return (& $Action $mountedPath)
+    } finally {
+        [GC]::Collect()
+        [GC]::WaitForPendingFinalizers()
+        $unloaded = $false
+        for ($attempt = 0; $attempt -lt 5; $attempt++) {
+            $unloadOut = & reg.exe unload "HKU\$mountName" 2>&1
+            if ($LASTEXITCODE -eq 0) {
+                $unloaded = $true
+                break
+            }
+            Start-Sleep -Milliseconds 200
+            [GC]::Collect()
+            [GC]::WaitForPendingFinalizers()
+        }
+        if (-not $unloaded) {
+            Write-Warning "Failed to unload temporary hive HKU\$mountName : $($unloadOut -join ' ')"
+        }
+    }
+}
+'@
+
+# ============================================================================
+# Persistence Removal, Disable, & Enable (Autoruns-parity)
 # Modeled on Sysinternals Autoruns conventions:
 #   - Registry disable moves values/subkeys to sibling '\AutorunsDisabled' key
-#   - Startup folder disable moves files/shortcuts to 'AutorunsDisabled\' subfolder
+#   - Registry enable restores values/subkeys from sibling '\AutorunsDisabled'
+#   - Startup folder disable/enable moves files to/from 'AutorunsDisabled\'
 #   - Delimited/multi-sz values (Winlogon Shell/Userinit, AppInit_DLLs, LSA,
-#     BootExecute, SecurityProviders, ProviderOrder) strip only the matching token
-#   - Scheduled tasks, services/drivers, IFEO debuggers, and WMI subscriptions
-#     capture pre-state before disable or removal for audit logging
+#     BootExecute, SecurityProviders, ProviderOrder) support token disable/enable/remove
+#   - Services/drivers preserve original Start type in AutorunsDisabled DWORD
+#   - StartupApproved (12-byte binary flags) and packaged-app StartupTask (State DWORD)
+#   - WMI subscriptions support reversible binding disable/enable and full removal
+#   - Unloaded user hives (NTUSER.DAT) via temporary HKU\IR_Temp_<guid> mount
 # ============================================================================
 
 function Invoke-ActionDeleteScheduledTask {
@@ -542,22 +734,55 @@ function Invoke-ActionDisableScheduledTask {
     return @{ preState = $result.PreState; disabled = $true }
 }
 
+function Invoke-ActionEnableScheduledTask {
+    param($Session, [string]$Target, [hashtable]$Params)
+    $result = Invoke-TargetScriptBlock -Session $Session -ScriptBlock {
+        param($taskSpec)
+        $task = $null
+        if ($taskSpec -like '\*') {
+            $lastSlash = $taskSpec.LastIndexOf('\')
+            $tPath = $taskSpec.Substring(0, $lastSlash + 1)
+            $tName = $taskSpec.Substring($lastSlash + 1)
+            $task = Get-ScheduledTask -TaskPath $tPath -TaskName $tName -ErrorAction Stop
+        } else {
+            $task = Get-ScheduledTask -TaskName $taskSpec -ErrorAction Stop | Select-Object -First 1
+        }
+        $preState = [PSCustomObject]@{
+            TaskName = $task.TaskName
+            TaskPath = $task.TaskPath
+            State    = $task.State.ToString()
+            Actions  = ($task.Actions | ForEach-Object { "$($_.Execute) $($_.Arguments)".Trim() }) -join '; '
+        }
+        $null = Enable-ScheduledTask -TaskPath $task.TaskPath -TaskName $task.TaskName -ErrorAction Stop
+        [PSCustomObject]@{ PreState = $preState; Enabled = $true }
+    } -ArgumentList @($Target)
+    return @{ preState = $result.PreState; enabled = $true }
+}
+
 function Invoke-ActionDisableService {
     param($Session, [string]$Target, [hashtable]$Params)
     $stopService = ($Params.stop -eq 'true' -or $Params.stop -eq $true)
+    $regRoot = if ($Params.services_reg_root) { [string]$Params.services_reg_root } else { 'HKLM:\SYSTEM\CurrentControlSet\Services' }
     $result = Invoke-TargetScriptBlock -Session $Session -ScriptBlock {
-        param($svcName, $stopIt)
-        $regKey = "HKLM:\SYSTEM\CurrentControlSet\Services\$svcName"
-        $svc = Get-Service -Name $svcName -ErrorAction SilentlyContinue
+        param($svcName, $stopIt, $servicesRoot)
+        $isLiveScm = ($servicesRoot -ieq 'HKLM:\SYSTEM\CurrentControlSet\Services')
+        $regKey = Join-Path $servicesRoot $svcName
+        $svc = if ($isLiveScm) { Get-Service -Name $svcName -ErrorAction SilentlyContinue } else { $null }
         $regProps = if (Test-Path -LiteralPath $regKey) { Get-ItemProperty -LiteralPath $regKey -ErrorAction SilentlyContinue } else { $null }
         if (-not $svc -and -not $regProps) {
             throw "Service or driver not found: $svcName"
         }
+        $origStart = if ($regProps -and $null -ne $regProps.Start) { [int]$regProps.Start } else { $null }
         $preState = [PSCustomObject]@{
             Name      = $svcName
             Status    = if ($svc) { $svc.Status.ToString() } else { 'Driver/Unknown' }
-            StartType = if ($svc) { $svc.StartType.ToString() } elseif ($null -ne $regProps.Start) { [string]$regProps.Start } else { 'Unknown' }
+            StartType = if ($svc) { $svc.StartType.ToString() } elseif ($null -ne $origStart) { [string]$origStart } else { 'Unknown' }
+            Start     = $origStart
             ImagePath = if ($regProps) { [string]$regProps.ImagePath } else { '' }
+        }
+        # Save original Start DWORD for Autoruns-style reversible restore (only when not already Disabled)
+        if ($regProps -and $null -ne $origStart -and $origStart -ne 4) {
+            Set-ItemProperty -LiteralPath $regKey -Name 'AutorunsDisabled' -Value $origStart -Type DWord -Force -ErrorAction Stop
         }
         if ($svc) {
             Set-Service -Name $svcName -StartupType Disabled -ErrorAction Stop
@@ -565,12 +790,55 @@ function Invoke-ActionDisableService {
                 Stop-Service -Name $svcName -Force -ErrorAction Stop
             }
         } else {
-            # Kernel/FS driver fallback: set Start=4 (Disabled) in Services key
-            Set-ItemProperty -LiteralPath $regKey -Name 'Start' -Value 4 -Type DWord -ErrorAction Stop
+            # Kernel/FS driver (or isolated test registry key): set Start=4 (Disabled)
+            Set-ItemProperty -LiteralPath $regKey -Name 'Start' -Value 4 -Type DWord -Force -ErrorAction Stop
         }
-        [PSCustomObject]@{ PreState = $preState; NewStartType = 'Disabled'; Stopped = $stopIt }
-    } -ArgumentList @($Target, $stopService)
-    return @{ preState = $result.PreState; disabled = $true }
+        [PSCustomObject]@{ PreState = $preState; NewStartType = 'Disabled'; SavedStart = $origStart; Stopped = $stopIt }
+    } -ArgumentList @($Target, $stopService, $regRoot)
+    return @{ preState = $result.PreState; savedStart = $result.SavedStart; disabled = $true }
+}
+
+function Invoke-ActionEnableService {
+    param($Session, [string]$Target, [hashtable]$Params)
+    $startService = ($Params.start -eq 'true' -or $Params.start -eq $true)
+    $overrideCode = if ($Params.start_type) { ConvertTo-ServiceStartCode -StartType ([string]$Params.start_type) } else { -1 }
+    $regRoot = if ($Params.services_reg_root) { [string]$Params.services_reg_root } else { 'HKLM:\SYSTEM\CurrentControlSet\Services' }
+    $result = Invoke-TargetScriptBlock -Session $Session -ScriptBlock {
+        param($svcName, $startIt, $explicitStartCode, $servicesRoot)
+        $isLiveScm = ($servicesRoot -ieq 'HKLM:\SYSTEM\CurrentControlSet\Services')
+        $regKey = Join-Path $servicesRoot $svcName
+        $svc = if ($isLiveScm) { Get-Service -Name $svcName -ErrorAction SilentlyContinue } else { $null }
+        $regProps = if (Test-Path -LiteralPath $regKey) { Get-ItemProperty -LiteralPath $regKey -ErrorAction SilentlyContinue } else { $null }
+        if (-not $svc -and -not $regProps) {
+            throw "Service or driver not found: $svcName"
+        }
+        $curStart = if ($regProps -and $null -ne $regProps.Start) { [int]$regProps.Start } else { $null }
+        $savedStart = if ($regProps -and ($regProps.PSObject.Properties.Name -contains 'AutorunsDisabled')) { [int]$regProps.AutorunsDisabled } else { $null }
+        $targetStart = if ($explicitStartCode -ge 0) { $explicitStartCode } elseif ($null -ne $savedStart) { $savedStart } else {
+            throw "Cannot determine original Start type for '$svcName' (no saved AutorunsDisabled value). Specify params.start_type (Boot/System/Automatic/Manual or 0-3)."
+        }
+        $preState = [PSCustomObject]@{
+            Name       = $svcName
+            Status     = if ($svc) { $svc.Status.ToString() } else { 'Driver/Unknown' }
+            Start      = $curStart
+            SavedStart = $savedStart
+            ImagePath  = if ($regProps) { [string]$regProps.ImagePath } else { '' }
+        }
+        if ($svc -and ($targetStart -eq 2 -or $targetStart -eq 3)) {
+            $stName = if ($targetStart -eq 2) { 'Automatic' } else { 'Manual' }
+            Set-Service -Name $svcName -StartupType $stName -ErrorAction Stop
+        } else {
+            Set-ItemProperty -LiteralPath $regKey -Name 'Start' -Value $targetStart -Type DWord -Force -ErrorAction Stop
+        }
+        if ($null -ne $savedStart) {
+            Remove-ItemProperty -LiteralPath $regKey -Name 'AutorunsDisabled' -Force -ErrorAction SilentlyContinue
+        }
+        if ($svc -and $startIt -and $svc.Status -ne 'Running') {
+            Start-Service -Name $svcName -ErrorAction Stop
+        }
+        [PSCustomObject]@{ PreState = $preState; RestoredStart = $targetStart; Started = $startIt }
+    } -ArgumentList @($Target, $startService, $overrideCode, $regRoot)
+    return @{ preState = $result.PreState; restoredStart = $result.RestoredStart; enabled = $true }
 }
 
 function Invoke-ActionDeleteService {
@@ -615,35 +883,30 @@ function Invoke-ActionDeleteService {
 function Invoke-ActionRegistryDelete {
     param($Session, [string]$Target, [hashtable]$Params)
     $valueName = $Params.value_name  # if null/empty, deletes the entire key
+    $ntuserPath = Resolve-NtuserPath -Params $Params
     $result = Invoke-TargetScriptBlock -Session $Session -ScriptBlock {
-        param($regPath, $valName)
-        $normPath = $regPath
-        if ($normPath -match '^HKEY_LOCAL_MACHINE\\(.*)$') { $normPath = "HKLM:\$($Matches[1])" }
-        elseif ($normPath -match '^HKEY_CURRENT_USER\\(.*)$') { $normPath = "HKCU:\$($Matches[1])" }
-        elseif ($normPath -match '^HKEY_CLASSES_ROOT\\(.*)$') { $normPath = "Registry::HKEY_CLASSES_ROOT\$($Matches[1])" }
-        elseif ($normPath -match '^HKEY_USERS\\(.*)$') { $normPath = "Registry::HKEY_USERS\$($Matches[1])" }
-        elseif ($normPath -match '^HKLM\\(.*)$') { $normPath = "HKLM:\$($Matches[1])" }
-        elseif ($normPath -match '^HKCU\\(.*)$') { $normPath = "HKCU:\$($Matches[1])" }
-        elseif ($normPath -match '^HKCR\\(.*)$') { $normPath = "Registry::HKEY_CLASSES_ROOT\$($Matches[1])" }
-        elseif ($normPath -match '^HKU\\(.*)$') { $normPath = "Registry::HKEY_USERS\$($Matches[1])" }
-
-        if ($valName) {
-            $item = Get-Item -LiteralPath $normPath -ErrorAction Stop
-            $rawVal = $item.GetValue($valName, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
-            if ($null -eq $rawVal) {
-                throw "Registry value '$valName' not found at '$normPath'"
+        param($regPath, $valName, $hivePath, $helperCode)
+        . ([scriptblock]::Create($helperCode))
+        Invoke-WithNtuserHive -RegPath $regPath -NtuserPath $hivePath -Action {
+            param($normPath)
+            if ($valName) {
+                $item = Get-Item -LiteralPath $normPath -ErrorAction Stop
+                $rawVal = $item.GetValue($valName, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+                if ($null -eq $rawVal) {
+                    throw "Registry value '$valName' not found at '$normPath'"
+                }
+                $valKind = $item.GetValueKind($valName).ToString()
+                $preState = [PSCustomObject]@{ Path = $normPath; Name = $valName; Kind = $valKind; Data = $rawVal }
+                Remove-ItemProperty -LiteralPath $normPath -Name $valName -Force -ErrorAction Stop
+                [PSCustomObject]@{ PreState = $preState; Type = 'value-deleted' }
+            } else {
+                $item = Get-Item -LiteralPath $normPath -ErrorAction Stop
+                $preState = [PSCustomObject]@{ Path = $normPath; Properties = @($item.Property) }
+                Remove-Item -LiteralPath $normPath -Recurse -Force -ErrorAction Stop
+                [PSCustomObject]@{ PreState = $preState; Type = 'key-deleted' }
             }
-            $valKind = $item.GetValueKind($valName).ToString()
-            $preState = [PSCustomObject]@{ Path = $normPath; Name = $valName; Kind = $valKind; Data = $rawVal }
-            Remove-ItemProperty -LiteralPath $normPath -Name $valName -Force -ErrorAction Stop
-            [PSCustomObject]@{ PreState = $preState; Type = 'value-deleted' }
-        } else {
-            $item = Get-Item -LiteralPath $normPath -ErrorAction Stop
-            $preState = [PSCustomObject]@{ Path = $normPath; Properties = @($item.Property) }
-            Remove-Item -LiteralPath $normPath -Recurse -Force -ErrorAction Stop
-            [PSCustomObject]@{ PreState = $preState; Type = 'key-deleted' }
         }
-    } -ArgumentList @($Target, $valueName)
+    } -ArgumentList @($Target, $valueName, $ntuserPath, $script:RemoteRegistryHelperCode)
     return @{ preState = $result.PreState; type = $result.Type }
 }
 
@@ -651,52 +914,121 @@ function Invoke-ActionDisableRegistryPersistence {
     param($Session, [string]$Target, [hashtable]$Params)
     # Autoruns-style reversible disable: moves a registry value or subkey into sibling '\AutorunsDisabled'
     $valueName = $Params.value_name
+    $ntuserPath = Resolve-NtuserPath -Params $Params
     $result = Invoke-TargetScriptBlock -Session $Session -ScriptBlock {
-        param($regPath, $valName)
-        $normPath = $regPath
-        if ($normPath -match '^HKEY_LOCAL_MACHINE\\(.*)$') { $normPath = "HKLM:\$($Matches[1])" }
-        elseif ($normPath -match '^HKEY_CURRENT_USER\\(.*)$') { $normPath = "HKCU:\$($Matches[1])" }
-        elseif ($normPath -match '^HKEY_CLASSES_ROOT\\(.*)$') { $normPath = "Registry::HKEY_CLASSES_ROOT\$($Matches[1])" }
-        elseif ($normPath -match '^HKEY_USERS\\(.*)$') { $normPath = "Registry::HKEY_USERS\$($Matches[1])" }
-        elseif ($normPath -match '^HKLM\\(.*)$') { $normPath = "HKLM:\$($Matches[1])" }
-        elseif ($normPath -match '^HKCU\\(.*)$') { $normPath = "HKCU:\$($Matches[1])" }
-        elseif ($normPath -match '^HKCR\\(.*)$') { $normPath = "Registry::HKEY_CLASSES_ROOT\$($Matches[1])" }
-        elseif ($normPath -match '^HKU\\(.*)$') { $normPath = "Registry::HKEY_USERS\$($Matches[1])" }
-
-        if ($valName) {
-            $srcKey = Get-Item -LiteralPath $normPath -ErrorAction Stop
-            $rawVal = $srcKey.GetValue($valName, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
-            if ($null -eq $rawVal) {
-                throw "Registry value '$valName' not found at '$normPath'"
+        param($regPath, $valName, $hivePath, $helperCode)
+        . ([scriptblock]::Create($helperCode))
+        Invoke-WithNtuserHive -RegPath $regPath -NtuserPath $hivePath -Action {
+            param($normPath)
+            if ($valName) {
+                $srcKey = Get-Item -LiteralPath $normPath -ErrorAction Stop
+                $rawVal = $srcKey.GetValue($valName, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+                if ($null -eq $rawVal) {
+                    throw "Registry value '$valName' not found at '$normPath'"
+                }
+                $valKind = $srcKey.GetValueKind($valName)
+                $disabledPath = Join-Path $normPath 'AutorunsDisabled'
+                if (-not (Test-Path -LiteralPath $disabledPath)) {
+                    $null = New-Item -Path $disabledPath -Force -ErrorAction Stop
+                }
+                Set-ItemProperty -LiteralPath $disabledPath -Name $valName -Value $rawVal -Type $valKind -Force -ErrorAction Stop
+                Remove-ItemProperty -LiteralPath $normPath -Name $valName -Force -ErrorAction Stop
+                $preState = [PSCustomObject]@{ Path = $normPath; Name = $valName; Kind = $valKind.ToString(); Data = $rawVal }
+                [PSCustomObject]@{ PreState = $preState; DisabledPath = $disabledPath; Type = 'value-disabled' }
+            } else {
+                $srcKey = Get-Item -LiteralPath $normPath -ErrorAction Stop
+                $parentPath = Split-Path -Path $normPath -Parent
+                $leafName = Split-Path -Path $normPath -Leaf
+                $disabledRoot = Join-Path $parentPath 'AutorunsDisabled'
+                if (-not (Test-Path -LiteralPath $disabledRoot)) {
+                    $null = New-Item -Path $disabledRoot -Force -ErrorAction Stop
+                }
+                $destPath = Join-Path $disabledRoot $leafName
+                if (Test-Path -LiteralPath $destPath) {
+                    Remove-Item -LiteralPath $destPath -Recurse -Force -ErrorAction Stop
+                }
+                Copy-Item -LiteralPath $normPath -Destination $destPath -Recurse -Force -ErrorAction Stop
+                Remove-Item -LiteralPath $normPath -Recurse -Force -ErrorAction Stop
+                $preState = [PSCustomObject]@{ Path = $normPath; Properties = @($srcKey.Property) }
+                [PSCustomObject]@{ PreState = $preState; DisabledPath = $destPath; Type = 'key-disabled' }
             }
-            $valKind = $srcKey.GetValueKind($valName)
-            $disabledPath = Join-Path $normPath 'AutorunsDisabled'
-            if (-not (Test-Path -LiteralPath $disabledPath)) {
-                $null = New-Item -Path $disabledPath -Force -ErrorAction Stop
-            }
-            Set-ItemProperty -LiteralPath $disabledPath -Name $valName -Value $rawVal -Type $valKind -Force -ErrorAction Stop
-            Remove-ItemProperty -LiteralPath $normPath -Name $valName -Force -ErrorAction Stop
-            $preState = [PSCustomObject]@{ Path = $normPath; Name = $valName; Kind = $valKind.ToString(); Data = $rawVal }
-            [PSCustomObject]@{ PreState = $preState; DisabledPath = $disabledPath; Type = 'value-disabled' }
-        } else {
-            $srcKey = Get-Item -LiteralPath $normPath -ErrorAction Stop
-            $parentPath = Split-Path -Path $normPath -Parent
-            $leafName = Split-Path -Path $normPath -Leaf
-            $disabledRoot = Join-Path $parentPath 'AutorunsDisabled'
-            if (-not (Test-Path -LiteralPath $disabledRoot)) {
-                $null = New-Item -Path $disabledRoot -Force -ErrorAction Stop
-            }
-            $destPath = Join-Path $disabledRoot $leafName
-            if (Test-Path -LiteralPath $destPath) {
-                Remove-Item -LiteralPath $destPath -Recurse -Force -ErrorAction Stop
-            }
-            Copy-Item -LiteralPath $normPath -Destination $destPath -Recurse -Force -ErrorAction Stop
-            Remove-Item -LiteralPath $normPath -Recurse -Force -ErrorAction Stop
-            $preState = [PSCustomObject]@{ Path = $normPath; Properties = @($srcKey.Property) }
-            [PSCustomObject]@{ PreState = $preState; DisabledPath = $destPath; Type = 'key-disabled' }
         }
-    } -ArgumentList @($Target, $valueName)
+    } -ArgumentList @($Target, $valueName, $ntuserPath, $script:RemoteRegistryHelperCode)
     return @{ preState = $result.PreState; disabledPath = $result.DisabledPath; type = $result.Type }
+}
+
+function Invoke-ActionEnableRegistryPersistence {
+    param($Session, [string]$Target, [hashtable]$Params)
+    # Autoruns-style reversible restore: moves a value or subkey from sibling '\AutorunsDisabled' back to parent
+    $valueName = $Params.value_name
+    $ntuserPath = Resolve-NtuserPath -Params $Params
+    $result = Invoke-TargetScriptBlock -Session $Session -ScriptBlock {
+        param($regPath, $valName, $hivePath, $helperCode)
+        . ([scriptblock]::Create($helperCode))
+        Invoke-WithNtuserHive -RegPath $regPath -NtuserPath $hivePath -Action {
+            param($normPath)
+            if ($valName) {
+                if ($normPath -match '^(.*)\\AutorunsDisabled$') {
+                    $activePath = $Matches[1]
+                    $disabledPath = $normPath
+                } else {
+                    $activePath = $normPath
+                    $disabledPath = Join-Path $normPath 'AutorunsDisabled'
+                }
+                if (-not (Test-Path -LiteralPath $disabledPath)) {
+                    throw "AutorunsDisabled key not found at '$disabledPath'"
+                }
+                $srcKey = Get-Item -LiteralPath $disabledPath -ErrorAction Stop
+                $rawVal = $srcKey.GetValue($valName, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+                if ($null -eq $rawVal) {
+                    throw "Disabled registry value '$valName' not found at '$disabledPath'"
+                }
+                $valKind = $srcKey.GetValueKind($valName)
+                if (-not (Test-Path -LiteralPath $activePath)) {
+                    $null = New-Item -Path $activePath -Force -ErrorAction Stop
+                }
+                Set-ItemProperty -LiteralPath $activePath -Name $valName -Value $rawVal -Type $valKind -Force -ErrorAction Stop
+                Remove-ItemProperty -LiteralPath $disabledPath -Name $valName -Force -ErrorAction Stop
+                # Clean up AutorunsDisabled if now empty
+                $remKey = Get-Item -LiteralPath $disabledPath -ErrorAction SilentlyContinue
+                if ($remKey -and $remKey.ValueCount -eq 0 -and $remKey.SubKeyCount -eq 0) {
+                    Remove-Item -LiteralPath $disabledPath -Force -ErrorAction SilentlyContinue
+                }
+                $preState = [PSCustomObject]@{ DisabledPath = $disabledPath; Name = $valName; Kind = $valKind.ToString(); Data = $rawVal }
+                [PSCustomObject]@{ PreState = $preState; RestoredPath = $activePath; Type = 'value-enabled' }
+            } else {
+                if ($normPath -match '^(.*)\\AutorunsDisabled\\([^\\]+)$') {
+                    $parentPath = $Matches[1]
+                    $leafName = $Matches[2]
+                    $disabledRoot = Join-Path $parentPath 'AutorunsDisabled'
+                    $srcDisabled = $normPath
+                    $destActive = Join-Path $parentPath $leafName
+                } else {
+                    $parentPath = Split-Path -Path $normPath -Parent
+                    $leafName = Split-Path -Path $normPath -Leaf
+                    $disabledRoot = Join-Path $parentPath 'AutorunsDisabled'
+                    $srcDisabled = Join-Path $disabledRoot $leafName
+                    $destActive = $normPath
+                }
+                if (-not (Test-Path -LiteralPath $srcDisabled)) {
+                    throw "Disabled registry subkey not found at '$srcDisabled'"
+                }
+                $srcKey = Get-Item -LiteralPath $srcDisabled -ErrorAction Stop
+                if (Test-Path -LiteralPath $destActive) {
+                    Remove-Item -LiteralPath $destActive -Recurse -Force -ErrorAction Stop
+                }
+                Copy-Item -LiteralPath $srcDisabled -Destination $destActive -Recurse -Force -ErrorAction Stop
+                Remove-Item -LiteralPath $srcDisabled -Recurse -Force -ErrorAction Stop
+                $remRoot = Get-Item -LiteralPath $disabledRoot -ErrorAction SilentlyContinue
+                if ($remRoot -and $remRoot.ValueCount -eq 0 -and $remRoot.SubKeyCount -eq 0) {
+                    Remove-Item -LiteralPath $disabledRoot -Force -ErrorAction SilentlyContinue
+                }
+                $preState = [PSCustomObject]@{ DisabledPath = $srcDisabled; Properties = @($srcKey.Property) }
+                [PSCustomObject]@{ PreState = $preState; RestoredPath = $destActive; Type = 'key-enabled' }
+            }
+        }
+    } -ArgumentList @($Target, $valueName, $ntuserPath, $script:RemoteRegistryHelperCode)
+    return @{ preState = $result.PreState; restoredPath = $result.RestoredPath; type = $result.Type }
 }
 
 function Invoke-ActionRemoveRegistryToken {
@@ -706,51 +1038,375 @@ function Invoke-ActionRemoveRegistryToken {
     $valueName = $Params.value_name
     $token = $Params.token
     $delimiter = if ($Params.delimiter) { $Params.delimiter } else { ',' }
+    $ntuserPath = Resolve-NtuserPath -Params $Params
     if (-not $valueName) { throw "registry-token removal requires params.value_name" }
     if (-not $token) { throw "registry-token removal requires params.token" }
 
     $result = Invoke-TargetScriptBlock -Session $Session -ScriptBlock {
-        param($regPath, $valName, $tok, $delim)
-        $normPath = $regPath
-        if ($normPath -match '^HKEY_LOCAL_MACHINE\\(.*)$') { $normPath = "HKLM:\$($Matches[1])" }
-        elseif ($normPath -match '^HKEY_CURRENT_USER\\(.*)$') { $normPath = "HKCU:\$($Matches[1])" }
-        elseif ($normPath -match '^HKLM\\(.*)$') { $normPath = "HKLM:\$($Matches[1])" }
-        elseif ($normPath -match '^HKCU\\(.*)$') { $normPath = "HKCU:\$($Matches[1])" }
-
-        $key = Get-Item -LiteralPath $normPath -ErrorAction Stop
-        $rawVal = $key.GetValue($valName, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
-        if ($null -eq $rawVal) {
-            throw "Registry value '$valName' not found at '$normPath'"
-        }
-        $kind = $key.GetValueKind($valName)
-        $preState = [PSCustomObject]@{ Path = $normPath; Name = $valName; Kind = $kind.ToString(); Data = $rawVal }
-
-        if ($kind -eq [Microsoft.Win32.RegistryValueKind]::MultiString) {
-            $items = @($rawVal)
-            $remaining = @($items | Where-Object { $_.Trim() -ine $tok.Trim() })
-            if ($remaining.Count -eq $items.Count) {
-                throw "Token '$tok' not found in MultiString value '$valName'"
+        param($regPath, $valName, $tok, $delim, $hivePath, $helperCode)
+        . ([scriptblock]::Create($helperCode))
+        Invoke-WithNtuserHive -RegPath $regPath -NtuserPath $hivePath -Action {
+            param($normPath)
+            $key = Get-Item -LiteralPath $normPath -ErrorAction Stop
+            $rawVal = $key.GetValue($valName, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+            if ($null -eq $rawVal) {
+                throw "Registry value '$valName' not found at '$normPath'"
             }
-            Set-ItemProperty -LiteralPath $normPath -Name $valName -Value ([string[]]$remaining) -Type MultiString -Force -ErrorAction Stop
-            return [PSCustomObject]@{ PreState = $preState; NewData = $remaining; Type = 'multi-sz-token-removed' }
-        } else {
-            $strVal = [string]$rawVal
-            $parts = if ($delim -eq 'space') {
-                @($strVal -split '\s+' | Where-Object { $_ -ne '' })
+            $kind = $key.GetValueKind($valName)
+            $preState = [PSCustomObject]@{ Path = $normPath; Name = $valName; Kind = $kind.ToString(); Data = $rawVal }
+
+            if ($kind -eq [Microsoft.Win32.RegistryValueKind]::MultiString) {
+                $items = @($rawVal)
+                $remaining = @($items | Where-Object { $_.Trim() -ine $tok.Trim() })
+                if ($remaining.Count -eq $items.Count) {
+                    throw "Token '$tok' not found in MultiString value '$valName'"
+                }
+                Set-ItemProperty -LiteralPath $normPath -Name $valName -Value ([string[]]$remaining) -Type MultiString -Force -ErrorAction Stop
+                return [PSCustomObject]@{ PreState = $preState; NewData = $remaining; Type = 'multi-sz-token-removed' }
             } else {
-                @($strVal.Split([string[]]@($delim), [System.StringSplitOptions]::RemoveEmptyEntries) | ForEach-Object { $_.Trim() })
+                $strVal = [string]$rawVal
+                $parts = if ($delim -eq 'space') {
+                    @($strVal -split '\s+' | Where-Object { $_ -ne '' })
+                } else {
+                    @($strVal.Split([string[]]@($delim), [System.StringSplitOptions]::RemoveEmptyEntries) | ForEach-Object { $_.Trim() })
+                }
+                $remaining = @($parts | Where-Object { $_ -ine $tok.Trim() })
+                if ($remaining.Count -eq $parts.Count) {
+                    throw "Token '$tok' not found in value '$valName'"
+                }
+                $joiner = if ($delim -eq 'space') { ' ' } else { $delim }
+                $newStr = ($remaining -join $joiner)
+                Set-ItemProperty -LiteralPath $normPath -Name $valName -Value $newStr -Type $kind -Force -ErrorAction Stop
+                return [PSCustomObject]@{ PreState = $preState; NewData = $newStr; Type = 'delimited-token-removed' }
             }
-            $remaining = @($parts | Where-Object { $_ -ine $tok.Trim() })
-            if ($remaining.Count -eq $parts.Count) {
-                throw "Token '$tok' not found in value '$valName'"
-            }
-            $joiner = if ($delim -eq 'space') { ' ' } else { $delim }
-            $newStr = ($remaining -join $joiner)
-            Set-ItemProperty -LiteralPath $normPath -Name $valName -Value $newStr -Type $kind -Force -ErrorAction Stop
-            return [PSCustomObject]@{ PreState = $preState; NewData = $newStr; Type = 'delimited-token-removed' }
         }
-    } -ArgumentList @($Target, $valueName, $token, $delimiter)
+    } -ArgumentList @($Target, $valueName, $token, $delimiter, $ntuserPath, $script:RemoteRegistryHelperCode)
     return @{ preState = $result.PreState; newData = $result.NewData; type = $result.Type }
+}
+
+function Invoke-ActionDisableRegistryToken {
+    param($Session, [string]$Target, [hashtable]$Params)
+    # Reversible token disable: removes token from active value and records it in sibling '\AutorunsDisabled'
+    $valueName = $Params.value_name
+    $token = $Params.token
+    $delimiter = if ($Params.delimiter) { $Params.delimiter } else { ',' }
+    $ntuserPath = Resolve-NtuserPath -Params $Params
+    if (-not $valueName) { throw "registry-token disable requires params.value_name" }
+    if (-not $token) { throw "registry-token disable requires params.token" }
+
+    $result = Invoke-TargetScriptBlock -Session $Session -ScriptBlock {
+        param($regPath, $valName, $tok, $delim, $hivePath, $helperCode)
+        . ([scriptblock]::Create($helperCode))
+        Invoke-WithNtuserHive -RegPath $regPath -NtuserPath $hivePath -Action {
+            param($normPath)
+            $key = Get-Item -LiteralPath $normPath -ErrorAction Stop
+            $rawVal = $key.GetValue($valName, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+            if ($null -eq $rawVal) {
+                throw "Registry value '$valName' not found at '$normPath'"
+            }
+            $kind = $key.GetValueKind($valName)
+            $preState = [PSCustomObject]@{ Path = $normPath; Name = $valName; Kind = $kind.ToString(); Data = $rawVal }
+
+            $matchedToken = $tok.Trim()
+            if ($kind -eq [Microsoft.Win32.RegistryValueKind]::MultiString) {
+                $items = @($rawVal)
+                $found = @($items | Where-Object { $_.Trim() -ieq $tok.Trim() })
+                if ($found.Count -eq 0) {
+                    throw "Token '$tok' not found in MultiString value '$valName'"
+                }
+                $matchedToken = $found[0].Trim()
+                $remaining = @($items | Where-Object { $_.Trim() -ine $tok.Trim() })
+                Set-ItemProperty -LiteralPath $normPath -Name $valName -Value ([string[]]$remaining) -Type MultiString -Force -ErrorAction Stop
+                $newData = $remaining
+                $resType = 'multi-sz-token-disabled'
+            } else {
+                $strVal = [string]$rawVal
+                $parts = if ($delim -eq 'space') {
+                    @($strVal -split '\s+' | Where-Object { $_ -ne '' })
+                } else {
+                    @($strVal.Split([string[]]@($delim), [System.StringSplitOptions]::RemoveEmptyEntries) | ForEach-Object { $_.Trim() })
+                }
+                $found = @($parts | Where-Object { $_ -ieq $tok.Trim() })
+                if ($found.Count -eq 0) {
+                    throw "Token '$tok' not found in value '$valName'"
+                }
+                $matchedToken = $found[0]
+                $remaining = @($parts | Where-Object { $_ -ine $tok.Trim() })
+                $joiner = if ($delim -eq 'space') { ' ' } else { $delim }
+                $newStr = ($remaining -join $joiner)
+                Set-ItemProperty -LiteralPath $normPath -Name $valName -Value $newStr -Type $kind -Force -ErrorAction Stop
+                $newData = $newStr
+                $resType = 'delimited-token-disabled'
+            }
+
+            # Record disabled token in sibling \AutorunsDisabled as REG_MULTI_SZ under $valName
+            $disabledPath = Join-Path $normPath 'AutorunsDisabled'
+            if (-not (Test-Path -LiteralPath $disabledPath)) {
+                $null = New-Item -Path $disabledPath -Force -ErrorAction Stop
+            }
+            $disabledKey = Get-Item -LiteralPath $disabledPath -ErrorAction Stop
+            $existingDisabled = $disabledKey.GetValue($valName, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+            $disabledList = @()
+            if ($null -ne $existingDisabled) {
+                $disabledList = @($existingDisabled | ForEach-Object { [string]$_ })
+            }
+            if (-not ($disabledList | Where-Object { $_.Trim() -ieq $matchedToken })) {
+                $disabledList += $matchedToken
+            }
+            Set-ItemProperty -LiteralPath $disabledPath -Name $valName -Value ([string[]]$disabledList) -Type MultiString -Force -ErrorAction Stop
+            [PSCustomObject]@{ PreState = $preState; NewData = $newData; DisabledPath = $disabledPath; DisabledToken = $matchedToken; Type = $resType }
+        }
+    } -ArgumentList @($Target, $valueName, $token, $delimiter, $ntuserPath, $script:RemoteRegistryHelperCode)
+    return @{ preState = $result.PreState; newData = $result.NewData; disabledPath = $result.DisabledPath; type = $result.Type }
+}
+
+function Invoke-ActionEnableRegistryToken {
+    param($Session, [string]$Target, [hashtable]$Params)
+    # Reversible token restore: reads disabled token(s) from sibling '\AutorunsDisabled' and restores without duplication
+    $valueName = $Params.value_name
+    $token = $Params.token
+    $delimiter = if ($Params.delimiter) { $Params.delimiter } else { ',' }
+    $ntuserPath = Resolve-NtuserPath -Params $Params
+    if (-not $valueName) { throw "registry-token enable requires params.value_name" }
+
+    $result = Invoke-TargetScriptBlock -Session $Session -ScriptBlock {
+        param($regPath, $valName, $tok, $delim, $hivePath, $helperCode)
+        . ([scriptblock]::Create($helperCode))
+        Invoke-WithNtuserHive -RegPath $regPath -NtuserPath $hivePath -Action {
+            param($normPath)
+            if ($normPath -match '^(.*)\\AutorunsDisabled$') {
+                $activePath = $Matches[1]
+                $disabledPath = $normPath
+            } else {
+                $activePath = $normPath
+                $disabledPath = Join-Path $normPath 'AutorunsDisabled'
+            }
+            if (-not (Test-Path -LiteralPath $disabledPath)) {
+                throw "AutorunsDisabled key not found at '$disabledPath'"
+            }
+            $disabledKey = Get-Item -LiteralPath $disabledPath -ErrorAction Stop
+            $savedVal = $disabledKey.GetValue($valName, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+            if ($null -eq $savedVal) {
+                throw "No disabled token metadata for '$valName' at '$disabledPath'"
+            }
+            $savedTokens = @($savedVal | ForEach-Object { [string]$_ } | Where-Object { $_.Trim() -ne '' })
+            $toRestore = @()
+            $leftDisabled = @()
+            if ($tok) {
+                foreach ($s in $savedTokens) {
+                    if ($s.Trim() -ieq $tok.Trim()) { $toRestore += $s.Trim() }
+                    else { $leftDisabled += $s }
+                }
+                if ($toRestore.Count -eq 0) {
+                    throw "Disabled token '$tok' not found in '$disabledPath' value '$valName'"
+                }
+            } else {
+                $toRestore = @($savedTokens | ForEach-Object { $_.Trim() })
+                $leftDisabled = @()
+            }
+
+            if (-not (Test-Path -LiteralPath $activePath)) {
+                $null = New-Item -Path $activePath -Force -ErrorAction Stop
+            }
+            $activeKey = Get-Item -LiteralPath $activePath -ErrorAction Stop
+            $rawVal = $activeKey.GetValue($valName, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+            $kind = if ($null -ne $rawVal) { $activeKey.GetValueKind($valName) } else { [Microsoft.Win32.RegistryValueKind]::String }
+            $preState = [PSCustomObject]@{ Path = $activePath; Name = $valName; Kind = $kind.ToString(); Data = $rawVal; DisabledTokens = $savedTokens }
+
+            if ($kind -eq [Microsoft.Win32.RegistryValueKind]::MultiString) {
+                $items = @(if ($null -ne $rawVal) { $rawVal | ForEach-Object { [string]$_ } })
+                foreach ($rt in $toRestore) {
+                    if (-not ($items | Where-Object { $_.Trim() -ieq $rt })) {
+                        $items += $rt
+                    }
+                }
+                Set-ItemProperty -LiteralPath $activePath -Name $valName -Value ([string[]]$items) -Type MultiString -Force -ErrorAction Stop
+                $newData = $items
+                $resType = 'multi-sz-token-enabled'
+            } else {
+                $strVal = if ($null -ne $rawVal) { [string]$rawVal } else { '' }
+                $parts = @(if ($delim -eq 'space') {
+                    $strVal -split '\s+' | Where-Object { $_ -ne '' }
+                } else {
+                    $strVal.Split([string[]]@($delim), [System.StringSplitOptions]::RemoveEmptyEntries) | ForEach-Object { $_.Trim() }
+                })
+                foreach ($rt in $toRestore) {
+                    if (-not ($parts | Where-Object { $_ -ieq $rt })) {
+                        $parts += $rt
+                    }
+                }
+                $joiner = if ($delim -eq 'space') { ' ' } else { $delim }
+                $newStr = ($parts -join $joiner)
+                Set-ItemProperty -LiteralPath $activePath -Name $valName -Value $newStr -Type $kind -Force -ErrorAction Stop
+                $newData = $newStr
+                $resType = 'delimited-token-enabled'
+            }
+
+            if ($leftDisabled.Count -gt 0) {
+                Set-ItemProperty -LiteralPath $disabledPath -Name $valName -Value ([string[]]$leftDisabled) -Type MultiString -Force -ErrorAction Stop
+            } else {
+                Remove-ItemProperty -LiteralPath $disabledPath -Name $valName -Force -ErrorAction SilentlyContinue
+                $remKey = Get-Item -LiteralPath $disabledPath -ErrorAction SilentlyContinue
+                if ($remKey -and $remKey.ValueCount -eq 0 -and $remKey.SubKeyCount -eq 0) {
+                    Remove-Item -LiteralPath $disabledPath -Force -ErrorAction SilentlyContinue
+                }
+            }
+            [PSCustomObject]@{ PreState = $preState; NewData = $newData; RestoredTokens = $toRestore; Type = $resType }
+        }
+    } -ArgumentList @($Target, $valueName, $token, $delimiter, $ntuserPath, $script:RemoteRegistryHelperCode)
+    return @{ preState = $result.PreState; newData = $result.NewData; restoredTokens = $result.RestoredTokens; type = $result.Type }
+}
+
+function Invoke-ActionDisableStartupApproved {
+    param($Session, [string]$Target, [hashtable]$Params)
+    # Windows Explorer/Task Manager StartupApproved 12-byte REG_BINARY:
+    # bytes 0..3 = 03 00 00 00 (disabled), bytes 4..11 = UTC FILETIME
+    $resolved = Resolve-StartupApprovedTarget -Target $Target -Params $Params
+    $ntuserPath = Resolve-NtuserPath -Params $Params
+    $disabledBytes = Get-StartupApprovedBytes -State 'Disabled'
+    $result = Invoke-TargetScriptBlock -Session $Session -ScriptBlock {
+        param($regPath, $valName, [byte[]]$newBytes, $hivePath, $helperCode)
+        . ([scriptblock]::Create($helperCode))
+        Invoke-WithNtuserHive -RegPath $regPath -NtuserPath $hivePath -Action {
+            param($normPath)
+            if (-not (Test-Path -LiteralPath $normPath)) {
+                $null = New-Item -Path $normPath -Force -ErrorAction Stop
+            }
+            $key = Get-Item -LiteralPath $normPath -ErrorAction Stop
+            $oldVal = $key.GetValue($valName, $null)
+            $oldHex = if ($oldVal -is [byte[]]) { ($oldVal | ForEach-Object { '{0:X2}' -f $_ }) -join ' ' } else { $null }
+            $preState = [PSCustomObject]@{ Path = $normPath; Name = $valName; OldBytesHex = $oldHex }
+            Set-ItemProperty -LiteralPath $normPath -Name $valName -Value $newBytes -Type Binary -Force -ErrorAction Stop
+            $newHex = ($newBytes | ForEach-Object { '{0:X2}' -f $_ }) -join ' '
+            [PSCustomObject]@{ PreState = $preState; NewBytesHex = $newHex; Type = 'startup-approved-disabled' }
+        }
+    } -ArgumentList @($resolved.KeyPath, $resolved.ValueName, $disabledBytes, $ntuserPath, $script:RemoteRegistryHelperCode)
+    return @{ preState = $result.PreState; newBytesHex = $result.NewBytesHex; type = $result.Type }
+}
+
+function Invoke-ActionEnableStartupApproved {
+    param($Session, [string]$Target, [hashtable]$Params)
+    # Windows Explorer/Task Manager StartupApproved 12-byte REG_BINARY:
+    # bytes 0..3 = 02 00 00 00 (enabled), bytes 4..11 = zeroed FILETIME
+    $resolved = Resolve-StartupApprovedTarget -Target $Target -Params $Params
+    $ntuserPath = Resolve-NtuserPath -Params $Params
+    $enabledBytes = Get-StartupApprovedBytes -State 'Enabled'
+    $result = Invoke-TargetScriptBlock -Session $Session -ScriptBlock {
+        param($regPath, $valName, [byte[]]$newBytes, $hivePath, $helperCode)
+        . ([scriptblock]::Create($helperCode))
+        Invoke-WithNtuserHive -RegPath $regPath -NtuserPath $hivePath -Action {
+            param($normPath)
+            if (-not (Test-Path -LiteralPath $normPath)) {
+                $null = New-Item -Path $normPath -Force -ErrorAction Stop
+            }
+            $key = Get-Item -LiteralPath $normPath -ErrorAction Stop
+            $oldVal = $key.GetValue($valName, $null)
+            $oldHex = if ($oldVal -is [byte[]]) { ($oldVal | ForEach-Object { '{0:X2}' -f $_ }) -join ' ' } else { $null }
+            $preState = [PSCustomObject]@{ Path = $normPath; Name = $valName; OldBytesHex = $oldHex }
+            Set-ItemProperty -LiteralPath $normPath -Name $valName -Value $newBytes -Type Binary -Force -ErrorAction Stop
+            $newHex = ($newBytes | ForEach-Object { '{0:X2}' -f $_ }) -join ' '
+            [PSCustomObject]@{ PreState = $preState; NewBytesHex = $newHex; Type = 'startup-approved-enabled' }
+        }
+    } -ArgumentList @($resolved.KeyPath, $resolved.ValueName, $enabledBytes, $ntuserPath, $script:RemoteRegistryHelperCode)
+    return @{ preState = $result.PreState; newBytesHex = $result.NewBytesHex; type = $result.Type }
+}
+
+function Invoke-ActionRemoveStartupApproved {
+    param($Session, [string]$Target, [hashtable]$Params)
+    $resolved = Resolve-StartupApprovedTarget -Target $Target -Params $Params
+    $ntuserPath = Resolve-NtuserPath -Params $Params
+    $result = Invoke-TargetScriptBlock -Session $Session -ScriptBlock {
+        param($regPath, $valName, $hivePath, $helperCode)
+        . ([scriptblock]::Create($helperCode))
+        Invoke-WithNtuserHive -RegPath $regPath -NtuserPath $hivePath -Action {
+            param($normPath)
+            $key = Get-Item -LiteralPath $normPath -ErrorAction Stop
+            $oldVal = $key.GetValue($valName, $null)
+            if ($null -eq $oldVal) {
+                throw "StartupApproved value '$valName' not found at '$normPath'"
+            }
+            $oldHex = if ($oldVal -is [byte[]]) { ($oldVal | ForEach-Object { '{0:X2}' -f $_ }) -join ' ' } else { [string]$oldVal }
+            $preState = [PSCustomObject]@{ Path = $normPath; Name = $valName; OldBytesHex = $oldHex }
+            Remove-ItemProperty -LiteralPath $normPath -Name $valName -Force -ErrorAction Stop
+            [PSCustomObject]@{ PreState = $preState; Type = 'startup-approved-removed' }
+        }
+    } -ArgumentList @($resolved.KeyPath, $resolved.ValueName, $ntuserPath, $script:RemoteRegistryHelperCode)
+    return @{ preState = $result.PreState; type = $result.Type }
+}
+
+function Invoke-ActionDisablePackagedApp {
+    param($Session, [string]$Target, [hashtable]$Params)
+    # UWP/MSIX StartupTask State DWORD: 1 = DisabledByUser (Autoruns/Task Manager convention)
+    $taskKeyPath = Resolve-PackagedAppTarget -Target $Target -Params $Params
+    $ntuserPath = Resolve-NtuserPath -Params $Params
+    $newState = if ($Params -and $Params.state) { [int]$Params.state } else { 1 }
+    $result = Invoke-TargetScriptBlock -Session $Session -ScriptBlock {
+        param($regPath, [int]$stateVal, $hivePath, $helperCode)
+        . ([scriptblock]::Create($helperCode))
+        Invoke-WithNtuserHive -RegPath $regPath -NtuserPath $hivePath -Action {
+            param($normPath)
+            if (-not (Test-Path -LiteralPath $normPath)) {
+                $null = New-Item -Path $normPath -Force -ErrorAction Stop
+            }
+            $key = Get-Item -LiteralPath $normPath -ErrorAction Stop
+            $oldState = $key.GetValue('State', $null)
+            $preState = [PSCustomObject]@{ Path = $normPath; State = $oldState }
+            Set-ItemProperty -LiteralPath $normPath -Name 'State' -Value $stateVal -Type DWord -Force -ErrorAction Stop
+            [PSCustomObject]@{ PreState = $preState; NewState = $stateVal; Type = 'packaged-app-disabled' }
+        }
+    } -ArgumentList @($taskKeyPath, $newState, $ntuserPath, $script:RemoteRegistryHelperCode)
+    return @{ preState = $result.PreState; newState = $result.NewState; type = $result.Type }
+}
+
+function Invoke-ActionEnablePackagedApp {
+    param($Session, [string]$Target, [hashtable]$Params)
+    # UWP/MSIX StartupTask State DWORD: 2 = Enabled (4 = EnabledByPolicy)
+    $taskKeyPath = Resolve-PackagedAppTarget -Target $Target -Params $Params
+    $ntuserPath = Resolve-NtuserPath -Params $Params
+    $newState = if ($Params -and $Params.state) { [int]$Params.state } else { 2 }
+    $result = Invoke-TargetScriptBlock -Session $Session -ScriptBlock {
+        param($regPath, [int]$stateVal, $hivePath, $helperCode)
+        . ([scriptblock]::Create($helperCode))
+        Invoke-WithNtuserHive -RegPath $regPath -NtuserPath $hivePath -Action {
+            param($normPath)
+            if (-not (Test-Path -LiteralPath $normPath)) {
+                $null = New-Item -Path $normPath -Force -ErrorAction Stop
+            }
+            $key = Get-Item -LiteralPath $normPath -ErrorAction Stop
+            $oldState = $key.GetValue('State', $null)
+            $preState = [PSCustomObject]@{ Path = $normPath; State = $oldState }
+            Set-ItemProperty -LiteralPath $normPath -Name 'State' -Value $stateVal -Type DWord -Force -ErrorAction Stop
+            [PSCustomObject]@{ PreState = $preState; NewState = $stateVal; Type = 'packaged-app-enabled' }
+        }
+    } -ArgumentList @($taskKeyPath, $newState, $ntuserPath, $script:RemoteRegistryHelperCode)
+    return @{ preState = $result.PreState; newState = $result.NewState; type = $result.Type }
+}
+
+function Invoke-ActionRemovePackagedApp {
+    param($Session, [string]$Target, [hashtable]$Params)
+    $taskKeyPath = Resolve-PackagedAppTarget -Target $Target -Params $Params
+    $ntuserPath = Resolve-NtuserPath -Params $Params
+    $deleteKey = ($Params -and ($Params.delete_key -eq 'true' -or $Params.delete_key -eq $true))
+    $result = Invoke-TargetScriptBlock -Session $Session -ScriptBlock {
+        param($regPath, [bool]$delKey, $hivePath, $helperCode)
+        . ([scriptblock]::Create($helperCode))
+        Invoke-WithNtuserHive -RegPath $regPath -NtuserPath $hivePath -Action {
+            param($normPath)
+            $key = Get-Item -LiteralPath $normPath -ErrorAction Stop
+            $oldState = $key.GetValue('State', $null)
+            $preState = [PSCustomObject]@{ Path = $normPath; State = $oldState; Properties = @($key.Property) }
+            if ($delKey) {
+                Remove-Item -LiteralPath $normPath -Recurse -Force -ErrorAction Stop
+                return [PSCustomObject]@{ PreState = $preState; Type = 'packaged-app-key-deleted' }
+            }
+            if ($null -eq $oldState) {
+                throw "StartupTask 'State' value not found at '$normPath'"
+            }
+            Remove-ItemProperty -LiteralPath $normPath -Name 'State' -Force -ErrorAction Stop
+            [PSCustomObject]@{ PreState = $preState; Type = 'packaged-app-state-removed' }
+        }
+    } -ArgumentList @($taskKeyPath, $deleteKey, $ntuserPath, $script:RemoteRegistryHelperCode)
+    return @{ preState = $result.PreState; type = $result.Type }
 }
 
 function Invoke-ActionDisableStartupEntry {
@@ -776,6 +1432,43 @@ function Invoke-ActionDisableStartupEntry {
     return @{ preState = $result.PreState; disabledPath = $result.DisabledPath; type = $result.Type }
 }
 
+function Invoke-ActionEnableStartupEntry {
+    param($Session, [string]$Target, [hashtable]$Params)
+    # Autoruns-style reversible restore: moves Startup folder file/shortcut from AutorunsDisabled\ back to parent
+    $result = Invoke-TargetScriptBlock -Session $Session -ScriptBlock {
+        param($filePath)
+        $parentDir = Split-Path -Path $filePath -Parent
+        $fileName = Split-Path -Path $filePath -Leaf
+        if ((Split-Path -Path $parentDir -Leaf) -ieq 'AutorunsDisabled') {
+            $disabledDir = $parentDir
+            $srcPath = $filePath
+            $destDir = Split-Path -Path $parentDir -Parent
+            $destPath = Join-Path $destDir $fileName
+        } else {
+            $disabledDir = Join-Path $parentDir 'AutorunsDisabled'
+            $srcPath = Join-Path $disabledDir $fileName
+            $destDir = $parentDir
+            $destPath = $filePath
+        }
+        if (-not (Test-Path -LiteralPath $srcPath)) {
+            throw "Disabled startup entry not found: $srcPath"
+        }
+        $item = Get-Item -LiteralPath $srcPath -Force -ErrorAction Stop
+        $hash = (Get-FileHash -LiteralPath $srcPath -Algorithm SHA256 -ErrorAction SilentlyContinue).Hash
+        if (-not (Test-Path -LiteralPath $destDir)) {
+            $null = New-Item -ItemType Directory -Path $destDir -Force -ErrorAction Stop
+        }
+        Move-Item -LiteralPath $item.FullName -Destination $destPath -Force -ErrorAction Stop
+        # Clean up AutorunsDisabled folder if now empty
+        if ((Get-ChildItem -LiteralPath $disabledDir -Force -ErrorAction SilentlyContinue | Measure-Object).Count -eq 0) {
+            Remove-Item -LiteralPath $disabledDir -Force -ErrorAction SilentlyContinue
+        }
+        $preState = [PSCustomObject]@{ DisabledPath = $item.FullName; Size = $item.Length; SHA256 = $hash }
+        [PSCustomObject]@{ PreState = $preState; RestoredPath = $destPath; Type = 'startup-enabled' }
+    } -ArgumentList @($Target)
+    return @{ preState = $result.PreState; restoredPath = $result.RestoredPath; type = $result.Type }
+}
+
 function Invoke-ActionRemoveStartupEntry {
     param($Session, [string]$Target, [hashtable]$Params)
     $quarantineDir = $Params.quarantine_dir
@@ -797,6 +1490,165 @@ function Invoke-ActionRemoveStartupEntry {
         [PSCustomObject]@{ PreState = $preState; Type = 'startup-deleted' }
     } -ArgumentList @($Target, $quarantineDir)
     return @{ preState = $result.PreState; type = $result.Type }
+}
+
+function ConvertTo-WmiBindingRecord {
+    param([object]$Binding)
+    $fClass = '__EventFilter'
+    $fName = ''
+    $cClass = 'CommandLineEventConsumer'
+    $cName = ''
+    if ($Binding.Filter -is [string]) {
+        if ($Binding.Filter -match '([^:\.\\]+)\.Name="([^"]+)"') {
+            $fClass = $Matches[1]
+            $fName = $Matches[2]
+        } else {
+            $fName = $Binding.Filter
+        }
+    } elseif ($Binding.Filter) {
+        if ($Binding.Filter.PSObject.Properties['CimClass'] -and $Binding.Filter.CimClass) {
+            $fClass = [string]$Binding.Filter.CimClass.CimClassName
+        } elseif ($Binding.Filter.PSObject.Properties['Class']) {
+            $fClass = [string]$Binding.Filter.Class
+        }
+        if ($Binding.Filter.PSObject.Properties['Name']) {
+            $fName = [string]$Binding.Filter.Name
+        }
+    }
+    if ($Binding.Consumer -is [string]) {
+        if ($Binding.Consumer -match '([^:\.\\]+)\.Name="([^"]+)"') {
+            $cClass = $Matches[1]
+            $cName = $Matches[2]
+        } else {
+            $cName = $Binding.Consumer
+        }
+    } elseif ($Binding.Consumer) {
+        if ($Binding.Consumer.PSObject.Properties['CimClass'] -and $Binding.Consumer.CimClass) {
+            $cClass = [string]$Binding.Consumer.CimClass.CimClassName
+        } elseif ($Binding.Consumer.PSObject.Properties['Class']) {
+            $cClass = [string]$Binding.Consumer.Class
+        }
+        if ($Binding.Consumer.PSObject.Properties['Name']) {
+            $cName = [string]$Binding.Consumer.Name
+        }
+    }
+    return [PSCustomObject]@{
+        FilterClass             = $fClass
+        FilterName              = $fName
+        ConsumerClass           = $cClass
+        ConsumerName            = $cName
+        DeliveryQoS             = if ($Binding.PSObject.Properties['DeliveryQoS']) { $Binding.DeliveryQoS } else { $null }
+        MaintainSecurityContext = if ($Binding.PSObject.Properties['MaintainSecurityContext']) { [bool]$Binding.MaintainSecurityContext } else { $false }
+        SlowDownProviders       = if ($Binding.PSObject.Properties['SlowDownProviders']) { [bool]$Binding.SlowDownProviders } else { $false }
+        DisabledAt              = (Get-Date).ToString('o')
+    }
+}
+
+function Invoke-ActionDisableWmiSubscription {
+    param($Session, [string]$Target, [hashtable]$Params)
+    # Reversible WMI disable: exports __FilterToConsumerBinding metadata to JSON backup
+    # and removes only the active binding while keeping __EventFilter and __EventConsumer intact.
+    $backupPath = if ($Params.backup_path) { [string]$Params.backup_path } else { 'C:\ProgramData\DetectionTools\AutorunsDisabled\wmi-subscriptions.json' }
+    $result = Invoke-TargetScriptBlock -Session $Session -ScriptBlock {
+        param($matchName, $stateFile)
+        $ns = 'root\subscription'
+        $bindings = @(Get-CimInstance -Namespace $ns -ClassName '__FilterToConsumerBinding' -ErrorAction SilentlyContinue |
+            Where-Object {
+                $fStr = if ($_.Filter -is [string]) { $_.Filter } elseif ($_.Filter) { "$($_.Filter.CimClass.CimClassName).Name=`"$($_.Filter.Name)`"" } else { '' }
+                $cStr = if ($_.Consumer -is [string]) { $_.Consumer } elseif ($_.Consumer) { "$($_.Consumer.CimClass.CimClassName).Name=`"$($_.Consumer.Name)`"" } else { '' }
+                ($cStr -like "*$matchName*") -or ($fStr -like "*$matchName*")
+            })
+        if ($bindings.Count -eq 0) {
+            throw "No active WMI __FilterToConsumerBinding matched '$matchName' in $ns"
+        }
+
+        $savedRecords = @()
+        if (Test-Path -LiteralPath $stateFile) {
+            $rawJson = Get-Content -LiteralPath $stateFile -Raw -ErrorAction SilentlyContinue
+            if ($rawJson -and $rawJson.Trim()) {
+                $parsed = $rawJson | ConvertFrom-Json
+                if ($parsed) { $savedRecords = @($parsed) }
+            }
+        }
+
+        $disabledNow = @()
+        foreach ($b in $bindings) {
+            $fClass = if ($b.Filter.CimClass) { [string]$b.Filter.CimClass.CimClassName } else { '__EventFilter' }
+            $fName = if ($b.Filter.Name) { [string]$b.Filter.Name } else { [string]$b.Filter }
+            $cClass = if ($b.Consumer.CimClass) { [string]$b.Consumer.CimClass.CimClassName } else { 'CommandLineEventConsumer' }
+            $cName = if ($b.Consumer.Name) { [string]$b.Consumer.Name } else { [string]$b.Consumer }
+            $rec = [PSCustomObject]@{
+                FilterClass             = $fClass
+                FilterName              = $fName
+                ConsumerClass           = $cClass
+                ConsumerName            = $cName
+                DeliveryQoS             = $b.DeliveryQoS
+                MaintainSecurityContext = [bool]$b.MaintainSecurityContext
+                SlowDownProviders       = [bool]$b.SlowDownProviders
+                DisabledAt              = (Get-Date).ToString('o')
+            }
+            $disabledNow += $rec
+            $savedRecords += $rec
+            Remove-CimInstance -InputObject $b -ErrorAction Stop
+        }
+
+        $stateDir = Split-Path -Path $stateFile -Parent
+        if ($stateDir -and -not (Test-Path -LiteralPath $stateDir)) {
+            $null = New-Item -ItemType Directory -Path $stateDir -Force -ErrorAction Stop
+        }
+        ConvertTo-Json -InputObject @($savedRecords) -Depth 5 | Set-Content -LiteralPath $stateFile -Encoding UTF8 -Force -ErrorAction Stop
+        [PSCustomObject]@{ PreState = $disabledNow; DisabledCount = $disabledNow.Count; BackupPath = $stateFile; Type = 'wmi-binding-disabled' }
+    } -ArgumentList @($Target, $backupPath)
+    return @{ preState = $result.PreState; disabledCount = $result.DisabledCount; backupPath = $result.BackupPath; type = $result.Type }
+}
+
+function Invoke-ActionEnableWmiSubscription {
+    param($Session, [string]$Target, [hashtable]$Params)
+    # Reversible WMI restore: re-creates __FilterToConsumerBinding from saved JSON backup state
+    $backupPath = if ($Params.backup_path) { [string]$Params.backup_path } else { 'C:\ProgramData\DetectionTools\AutorunsDisabled\wmi-subscriptions.json' }
+    $result = Invoke-TargetScriptBlock -Session $Session -ScriptBlock {
+        param($matchName, $stateFile)
+        $ns = 'root\subscription'
+        if (-not (Test-Path -LiteralPath $stateFile)) {
+            throw "WMI disabled-binding backup not found: $stateFile"
+        }
+        $rawJson = Get-Content -LiteralPath $stateFile -Raw -ErrorAction Stop
+        $allRecords = @(if ($rawJson -and $rawJson.Trim()) { $rawJson | ConvertFrom-Json })
+        $toRestore = @($allRecords | Where-Object { ($_.ConsumerName -like "*$matchName*") -or ($_.FilterName -like "*$matchName*") })
+        $remaining = @($allRecords | Where-Object { -not (($_.ConsumerName -like "*$matchName*") -or ($_.FilterName -like "*$matchName*")) })
+        if ($toRestore.Count -eq 0) {
+            throw "No saved WMI binding record matched '$matchName' in '$stateFile'"
+        }
+
+        $restored = @()
+        foreach ($rec in $toRestore) {
+            $escFilter = $rec.FilterName -replace "'", "\'"
+            $escConsumer = $rec.ConsumerName -replace "'", "\'"
+            $filterObj = Get-CimInstance -Namespace $ns -ClassName $rec.FilterClass -Filter "Name='$escFilter'" -ErrorAction Stop | Select-Object -First 1
+            $consumerObj = Get-CimInstance -Namespace $ns -ClassName $rec.ConsumerClass -Filter "Name='$escConsumer'" -ErrorAction Stop | Select-Object -First 1
+            if (-not $filterObj) { throw "WMI Filter '$($rec.FilterName)' not found in $ns" }
+            if (-not $consumerObj) { throw "WMI Consumer '$($rec.ConsumerName)' not found in $ns" }
+            $props = @{
+                Filter                  = $filterObj
+                Consumer                = $consumerObj
+                MaintainSecurityContext = [bool]$rec.MaintainSecurityContext
+                SlowDownProviders       = [bool]$rec.SlowDownProviders
+            }
+            if ($null -ne $rec.DeliveryQoS) {
+                $props['DeliveryQoS'] = [uint32]$rec.DeliveryQoS
+            }
+            $null = New-CimInstance -Namespace $ns -ClassName '__FilterToConsumerBinding' -Property $props -ErrorAction Stop
+            $restored += $rec
+        }
+
+        if ($remaining.Count -gt 0) {
+            ConvertTo-Json -InputObject @($remaining) -Depth 5 | Set-Content -LiteralPath $stateFile -Encoding UTF8 -Force -ErrorAction Stop
+        } else {
+            Remove-Item -LiteralPath $stateFile -Force -ErrorAction SilentlyContinue
+        }
+        [PSCustomObject]@{ PreState = $restored; RestoredCount = $restored.Count; BackupPath = $stateFile; Type = 'wmi-binding-enabled' }
+    } -ArgumentList @($Target, $backupPath)
+    return @{ preState = $result.PreState; restoredCount = $result.RestoredCount; backupPath = $result.BackupPath; type = $result.Type }
 }
 
 function Invoke-ActionRemoveWmiSubscription {
@@ -844,15 +1696,21 @@ function Invoke-ActionRemoveWmiSubscription {
 
 function Resolve-PersistenceType {
     param([string]$Target, [hashtable]$Params)
-    if ($Params.type) { return $Params.type.ToLowerInvariant() }
+    if ($Params -and $Params.type) {
+        $t = ([string]$Params.type).ToLowerInvariant()
+        if ($t -eq 'startup-task') { return 'packaged-app' }
+        return $t
+    }
     if ($Target -match '^(HKLM|HKCU|HKCR|HKU|HKEY_LOCAL_MACHINE|HKEY_CURRENT_USER|HKEY_CLASSES_ROOT|HKEY_USERS)[:\\]') {
-        if ($Params.token) { return 'registry-token' }
-        if ($Params.value_name) { return 'registry-value' }
+        if ($Target -match '\\Explorer\\StartupApproved\\(Run|Run32|StartupFolder)(\\|$)') { return 'startup-approved' }
+        if ($Target -match '\\AppModel\\SystemAppData\\') { return 'packaged-app' }
+        if ($Params -and $Params.token) { return 'registry-token' }
+        if ($Params -and $Params.value_name) { return 'registry-value' }
         return 'registry-key'
     }
     if ($Target -like '\*') { return 'scheduled-task' }
     if ($Target -match '^[A-Za-z]:\\' -or $Target -like '\\*') { return 'startup-file' }
-    throw "Cannot infer persistence type for '$Target'. Set params.type to one of: registry-value, registry-key, registry-token, startup-file, scheduled-task, service, driver, ifeo-debugger, wmi-subscription."
+    throw "Cannot infer persistence type for '$Target'. Set params.type to one of: registry-value, registry-key, registry-token, startup-file, startup-approved, packaged-app, scheduled-task, service, driver, ifeo-debugger, wmi-subscription."
 }
 
 function Invoke-ActionRemovePersistence {
@@ -860,15 +1718,20 @@ function Invoke-ActionRemovePersistence {
     $pType = Resolve-PersistenceType -Target $Target -Params $Params
     switch ($pType) {
         'registry-value'   { return Invoke-ActionRegistryDelete -Session $Session -Target $Target -Params $Params }
-        'registry-key'     { return Invoke-ActionRegistryDelete -Session $Session -Target $Target -Params @{} }
+        'registry-key'     {
+            $keyParams = if ($Params) { $p = $Params.Clone(); $p.Remove('value_name'); $p } else { @{} }
+            return Invoke-ActionRegistryDelete -Session $Session -Target $Target -Params $keyParams
+        }
         'registry-token'   { return Invoke-ActionRemoveRegistryToken -Session $Session -Target $Target -Params $Params }
         'startup-file'     { return Invoke-ActionRemoveStartupEntry -Session $Session -Target $Target -Params $Params }
+        'startup-approved' { return Invoke-ActionRemoveStartupApproved -Session $Session -Target $Target -Params $Params }
+        'packaged-app'     { return Invoke-ActionRemovePackagedApp -Session $Session -Target $Target -Params $Params }
         'scheduled-task'   { return Invoke-ActionDeleteScheduledTask -Session $Session -Target $Target -Params $Params }
         'service'          { return Invoke-ActionDeleteService -Session $Session -Target $Target -Params $Params }
         'driver'           { return Invoke-ActionDeleteService -Session $Session -Target $Target -Params $Params }
         'wmi-subscription' { return Invoke-ActionRemoveWmiSubscription -Session $Session -Target $Target -Params $Params }
         'ifeo-debugger' {
-            $ifeoPath = if ($Target -match '^(HKLM|HKEY_LOCAL_MACHINE)[:\\]') { $Target } else { "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\$Target" }
+            $ifeoPath = if ($Target -match '^(HKLM|HKCU|HKEY_LOCAL_MACHINE|HKEY_CURRENT_USER)[:\\]') { $Target } else { "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\$Target" }
             return Invoke-ActionRegistryDelete -Session $Session -Target $ifeoPath -Params @{ value_name = 'Debugger' }
         }
         default { throw "Unsupported persistence type for removal: $pType" }
@@ -879,17 +1742,49 @@ function Invoke-ActionDisablePersistence {
     param($Session, [string]$Target, [hashtable]$Params)
     $pType = Resolve-PersistenceType -Target $Target -Params $Params
     switch ($pType) {
-        'registry-value' { return Invoke-ActionDisableRegistryPersistence -Session $Session -Target $Target -Params $Params }
-        'registry-key'   { return Invoke-ActionDisableRegistryPersistence -Session $Session -Target $Target -Params @{} }
-        'startup-file'   { return Invoke-ActionDisableStartupEntry -Session $Session -Target $Target -Params $Params }
-        'scheduled-task' { return Invoke-ActionDisableScheduledTask -Session $Session -Target $Target -Params $Params }
-        'service'        { return Invoke-ActionDisableService -Session $Session -Target $Target -Params $Params }
-        'driver'         { return Invoke-ActionDisableService -Session $Session -Target $Target -Params $Params }
+        'registry-value'   { return Invoke-ActionDisableRegistryPersistence -Session $Session -Target $Target -Params $Params }
+        'registry-key'     {
+            $keyParams = if ($Params) { $p = $Params.Clone(); $p.Remove('value_name'); $p } else { @{} }
+            return Invoke-ActionDisableRegistryPersistence -Session $Session -Target $Target -Params $keyParams
+        }
+        'registry-token'   { return Invoke-ActionDisableRegistryToken -Session $Session -Target $Target -Params $Params }
+        'startup-file'     { return Invoke-ActionDisableStartupEntry -Session $Session -Target $Target -Params $Params }
+        'startup-approved' { return Invoke-ActionDisableStartupApproved -Session $Session -Target $Target -Params $Params }
+        'packaged-app'     { return Invoke-ActionDisablePackagedApp -Session $Session -Target $Target -Params $Params }
+        'scheduled-task'   { return Invoke-ActionDisableScheduledTask -Session $Session -Target $Target -Params $Params }
+        'service'          { return Invoke-ActionDisableService -Session $Session -Target $Target -Params $Params }
+        'driver'           { return Invoke-ActionDisableService -Session $Session -Target $Target -Params $Params }
+        'wmi-subscription' { return Invoke-ActionDisableWmiSubscription -Session $Session -Target $Target -Params $Params }
         'ifeo-debugger' {
-            $ifeoPath = if ($Target -match '^(HKLM|HKEY_LOCAL_MACHINE)[:\\]') { $Target } else { "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\$Target" }
+            $ifeoPath = if ($Target -match '^(HKLM|HKCU|HKEY_LOCAL_MACHINE|HKEY_CURRENT_USER)[:\\]') { $Target } else { "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\$Target" }
             return Invoke-ActionDisableRegistryPersistence -Session $Session -Target $ifeoPath -Params @{ value_name = 'Debugger' }
         }
-        default { throw "Unsupported persistence type for disable (use remove-persistence instead): $pType" }
+        default { throw "Unsupported persistence type for disable: $pType" }
+    }
+}
+
+function Invoke-ActionEnablePersistence {
+    param($Session, [string]$Target, [hashtable]$Params)
+    $pType = Resolve-PersistenceType -Target $Target -Params $Params
+    switch ($pType) {
+        'registry-value'   { return Invoke-ActionEnableRegistryPersistence -Session $Session -Target $Target -Params $Params }
+        'registry-key'     {
+            $keyParams = if ($Params) { $p = $Params.Clone(); $p.Remove('value_name'); $p } else { @{} }
+            return Invoke-ActionEnableRegistryPersistence -Session $Session -Target $Target -Params $keyParams
+        }
+        'registry-token'   { return Invoke-ActionEnableRegistryToken -Session $Session -Target $Target -Params $Params }
+        'startup-file'     { return Invoke-ActionEnableStartupEntry -Session $Session -Target $Target -Params $Params }
+        'startup-approved' { return Invoke-ActionEnableStartupApproved -Session $Session -Target $Target -Params $Params }
+        'packaged-app'     { return Invoke-ActionEnablePackagedApp -Session $Session -Target $Target -Params $Params }
+        'scheduled-task'   { return Invoke-ActionEnableScheduledTask -Session $Session -Target $Target -Params $Params }
+        'service'          { return Invoke-ActionEnableService -Session $Session -Target $Target -Params $Params }
+        'driver'           { return Invoke-ActionEnableService -Session $Session -Target $Target -Params $Params }
+        'wmi-subscription' { return Invoke-ActionEnableWmiSubscription -Session $Session -Target $Target -Params $Params }
+        'ifeo-debugger' {
+            $ifeoPath = if ($Target -match '^(HKLM|HKCU|HKEY_LOCAL_MACHINE|HKEY_CURRENT_USER)[:\\]') { $Target } else { "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\$Target" }
+            return Invoke-ActionEnableRegistryPersistence -Session $Session -Target $ifeoPath -Params @{ value_name = 'Debugger' }
+        }
+        default { throw "Unsupported persistence type for enable: $pType" }
     }
 }
 
@@ -1167,8 +2062,11 @@ $script:DestructiveActions = @(
     'delete-scheduled-task', 'disable-scheduled-task',
     'disable-service', 'delete-service',
     'remove-persistence', 'disable-persistence',
-    'registry-delete', 'disable-registry-persistence', 'remove-registry-token',
-    'disable-startup-entry', 'remove-startup-entry', 'remove-wmi-subscription',
+    'registry-delete', 'disable-registry-persistence', 'remove-registry-token', 'disable-registry-token',
+    'disable-startup-entry', 'remove-startup-entry',
+    'disable-startup-approved', 'remove-startup-approved',
+    'disable-packaged-app', 'remove-packaged-app',
+    'disable-wmi-subscription', 'remove-wmi-subscription',
     'isolate-host',
     'reset-local-password', 'reset-domain-password', 'reset-password',
     'disable-user', 'force-logoff', 'block-hash'
@@ -1186,17 +2084,32 @@ $script:WindowsActions = @{
     'collect-file'                 = 'Invoke-ActionCollectFile'
     'delete-scheduled-task'        = 'Invoke-ActionDeleteScheduledTask'
     'disable-scheduled-task'       = 'Invoke-ActionDisableScheduledTask'
+    'enable-scheduled-task'        = 'Invoke-ActionEnableScheduledTask'
     'disable-service'              = 'Invoke-ActionDisableService'
+    'enable-service'               = 'Invoke-ActionEnableService'
     'delete-service'               = 'Invoke-ActionDeleteService'
     'registry-delete'              = 'Invoke-ActionRegistryDelete'
     'registry-set'                 = 'Invoke-ActionSetRegistryValue'
     'disable-registry-persistence' = 'Invoke-ActionDisableRegistryPersistence'
+    'enable-registry-persistence'  = 'Invoke-ActionEnableRegistryPersistence'
     'remove-registry-token'        = 'Invoke-ActionRemoveRegistryToken'
+    'disable-registry-token'       = 'Invoke-ActionDisableRegistryToken'
+    'enable-registry-token'        = 'Invoke-ActionEnableRegistryToken'
     'disable-startup-entry'        = 'Invoke-ActionDisableStartupEntry'
+    'enable-startup-entry'         = 'Invoke-ActionEnableStartupEntry'
     'remove-startup-entry'         = 'Invoke-ActionRemoveStartupEntry'
+    'disable-startup-approved'     = 'Invoke-ActionDisableStartupApproved'
+    'enable-startup-approved'      = 'Invoke-ActionEnableStartupApproved'
+    'remove-startup-approved'      = 'Invoke-ActionRemoveStartupApproved'
+    'disable-packaged-app'         = 'Invoke-ActionDisablePackagedApp'
+    'enable-packaged-app'          = 'Invoke-ActionEnablePackagedApp'
+    'remove-packaged-app'          = 'Invoke-ActionRemovePackagedApp'
+    'disable-wmi-subscription'     = 'Invoke-ActionDisableWmiSubscription'
+    'enable-wmi-subscription'      = 'Invoke-ActionEnableWmiSubscription'
     'remove-wmi-subscription'      = 'Invoke-ActionRemoveWmiSubscription'
     'remove-persistence'           = 'Invoke-ActionRemovePersistence'
     'disable-persistence'          = 'Invoke-ActionDisablePersistence'
+    'enable-persistence'           = 'Invoke-ActionEnablePersistence'
     'firewall-block'               = 'Invoke-ActionFirewallBlock'
     'firewall-remove-rule'         = 'Invoke-ActionFirewallRemoveRule'
     'isolate-host'                 = 'Invoke-ActionIsolateHost'
@@ -1241,10 +2154,35 @@ function Invoke-ResponseAction {
 
     if ($isDryRun) {
         $dryDetail = 'WhatIf mode -- no action taken'
-        if ($Platform -ne 'linux' -and ($Action -eq 'remove-persistence' -or $Action -eq 'disable-persistence')) {
+        if ($Platform -ne 'linux') {
+            $ntuserPath = Resolve-NtuserPath -Params $Params
+            $hiveSuffix = ''
             try {
-                $resolvedType = Resolve-PersistenceType -Target $Target -Params $Params
-                $dryDetail = "WhatIf mode -- would $Action (type=$resolvedType) -- no action taken"
+                if ($Action -in @('remove-persistence', 'disable-persistence', 'enable-persistence')) {
+                    $resolvedType = Resolve-PersistenceType -Target $Target -Params $Params
+                    if ($ntuserPath) {
+                        $regTarget = switch ($resolvedType) {
+                            'startup-approved' { (Resolve-StartupApprovedTarget -Target $Target -Params $Params).KeyPath }
+                            'packaged-app'     { Resolve-PackagedAppTarget -Target $Target -Params $Params }
+                            default            { $Target }
+                        }
+                        $null = Resolve-NtuserRegistryPath -RegPath $regTarget -MountName 'IR_Temp_DryRun'
+                        $hiveSuffix = ", ntuser=$ntuserPath"
+                    }
+                    $dryDetail = "WhatIf mode -- would $Action (type=$resolvedType$hiveSuffix) -- no action taken"
+                } elseif ($ntuserPath) {
+                    $regTarget = switch ($Action) {
+                        { $_ -in @('disable-startup-approved', 'enable-startup-approved', 'remove-startup-approved') } {
+                            (Resolve-StartupApprovedTarget -Target $Target -Params $Params).KeyPath
+                        }
+                        { $_ -in @('disable-packaged-app', 'enable-packaged-app', 'remove-packaged-app') } {
+                            Resolve-PackagedAppTarget -Target $Target -Params $Params
+                        }
+                        default { $Target }
+                    }
+                    $null = Resolve-NtuserRegistryPath -RegPath $regTarget -MountName 'IR_Temp_DryRun'
+                    $dryDetail = "WhatIf mode -- would $Action (ntuser=$ntuserPath) -- no action taken"
+                }
             } catch {
                 $dryDetail = "WhatIf validation error: $($_.Exception.Message)"
             }

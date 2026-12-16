@@ -460,17 +460,25 @@ See `examples/playbook-sample.yml` for a complete example covering all action ty
 | `delete-file` | ✅ | ✅ | Delete a file |
 | `quarantine-file` | ✅ | ✅ | Move to quarantine dir with hash rename |
 | `collect-file` | ✅ | ✅ | Copy file to operator machine |
-| `disable-persistence` | ✅ | — | Reversible Autoruns-style disable (`\AutorunsDisabled` for registry/startup, disable task/service/IFEO) |
-| `remove-persistence` | ✅ | — | Unified persistence removal (`registry-value`, `registry-key`, `registry-token`, `startup-file`, `scheduled-task`, `service`, `driver`, `ifeo-debugger`, `wmi-subscription`) |
-| `disable-registry-persistence` | ✅ | — | Move registry value or subkey to sibling `\AutorunsDisabled` key |
-| `remove-registry-token` | ✅ | — | Strip a single token from delimited or `REG_MULTI_SZ` values (Winlogon, AppInit_DLLs, LSA, BootExecute) |
+| `disable-persistence` | ✅ | — | Reversible Autoruns-style disable (`registry-value`, `registry-key`, `registry-token`, `startup-file`, `startup-approved`, `packaged-app`/`startup-task`, `scheduled-task`, `service`, `driver`, `ifeo-debugger`, `wmi-subscription`; supports `ntuser_path`/`user_profile` for unloaded user hives) |
+| `enable-persistence` | ✅ | — | Reversible Autoruns-style restore across all persistence types (restores `\AutorunsDisabled` values/keys/tokens/files, saved service `Start` type or `params.start_type`, scheduled tasks, `StartupApproved`, `StartupTask`, and WMI bindings) |
+| `remove-persistence` | ✅ | — | Unified persistence removal (`registry-value`, `registry-key`, `registry-token`, `startup-file`, `startup-approved`, `packaged-app`/`startup-task`, `scheduled-task`, `service`, `driver`, `ifeo-debugger`, `wmi-subscription`) |
+| `disable-registry-persistence` | ✅ | — | Move registry value or subkey to sibling `\AutorunsDisabled` key (supports `ntuser_path`/`user_profile`) |
+| `enable-registry-persistence` | ✅ | — | Restore registry value or subkey from sibling `\AutorunsDisabled` key (supports `ntuser_path`/`user_profile`) |
+| `disable-registry-token` | ✅ | — | Reversibly strip a single token from delimited or `REG_MULTI_SZ` values and save metadata in `\AutorunsDisabled` |
+| `enable-registry-token` | ✅ | — | Restore a disabled token from `\AutorunsDisabled` without duplicating it |
+| `remove-registry-token` | ✅ | — | Permanently strip a single token from delimited or `REG_MULTI_SZ` values (Winlogon, AppInit_DLLs, LSA, BootExecute) |
 | `disable-startup-entry` | ✅ | — | Move Startup folder shortcut/file into `AutorunsDisabled\` subfolder |
+| `enable-startup-entry` | ✅ | — | Restore Startup folder shortcut/file from `AutorunsDisabled\` subfolder |
 | `remove-startup-entry` | ✅ | — | Delete (or quarantine) a Startup folder shortcut/file |
-| `disable-scheduled-task` | ✅ | — | Disable a scheduled task (supports `\TaskPath\TaskName`) |
+| `disable-startup-approved` / `enable-startup-approved` / `remove-startup-approved` | ✅ | — | Manage 12-byte binary `StartupApproved` (`Run`, `Run32`, `StartupFolder`) state flags (`03 00 00 00` + FILETIME disabled; `02 00 00 00` + zeroed FILETIME enabled) |
+| `disable-packaged-app` / `enable-packaged-app` / `remove-packaged-app` | ✅ | — | Manage UWP/MSIX `StartupTask` `State` DWORD (`1` = `DisabledByUser`, `2` = `Enabled`) under `AppModel\SystemAppData\<PFN>\<TaskId>` |
+| `disable-scheduled-task` / `enable-scheduled-task` | ✅ | — | Disable or re-enable a scheduled task (supports `\TaskPath\TaskName`) |
 | `delete-scheduled-task` | ✅ | — | Unregister a scheduled task (supports `\TaskPath\TaskName`) |
-| `disable-service` | ✅ | ✅ | Disable (and optionally stop) a service or kernel driver |
+| `disable-service` / `enable-service` | ✅ | ✅ (disable) | Disable (saving original `Start` DWORD in `AutorunsDisabled`) or re-enable a service/driver (restoring original `Start` or `params.start_type`) |
 | `delete-service` | ✅ | — | Stop and delete a service/driver (or clear `Parameters\ServiceDll`) |
-| `remove-wmi-subscription` | ✅ | — | Remove `ROOT\subscription` binding, consumer, and optional event filter |
+| `disable-wmi-subscription` / `enable-wmi-subscription` | ✅ | — | Export and remove only `__FilterToConsumerBinding` (keeping Filter/Consumer intact), or re-create the binding from saved JSON backup |
+| `remove-wmi-subscription` | ✅ | — | Permanently remove `ROOT\subscription` binding, consumer, and optional event filter |
 | `remove-cron` | — | ✅ | Remove a cron entry |
 | `remove-authorized-key` | — | ✅ | Remove an SSH authorized key |
 | `registry-delete` | ✅ | — | Delete registry key or value |

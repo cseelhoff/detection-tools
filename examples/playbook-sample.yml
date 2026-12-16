@@ -97,12 +97,12 @@ hosts:
       - action: isolate-host               # Full network isolation (allow only management)
         target: "10.0.0.0/24"             # Management subnet
 
-  # ---------- Windows host: Autoruns-parity persistence disable & removal ----------
+  # ---------- Windows host: Autoruns-parity persistence disable, enable & removal ----------
   - host: workstation2.example.local
     credential: domain-admin
     platform: windows
     actions:
-      # Reversible Autoruns-style disable (moves to sibling \AutorunsDisabled or disables task/service)
+      # Reversible Autoruns-style disable (moves to sibling \AutorunsDisabled or disables task/service/WMI)
       - action: disable-persistence
         target: "HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run"
         params:
@@ -112,12 +112,79 @@ hosts:
         target: "C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\StartUp\\evil.lnk"
         params:
           type: startup-file
+      - action: disable-persistence        # Reversible token disable (saved to sibling \AutorunsDisabled)
+        target: "HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon"
+        params:
+          type: registry-token
+          value_name: "Userinit"
+          token: "C:\\Windows\\Temp\\evil.exe"
+          delimiter: ","
+      - action: disable-persistence        # StartupApproved 12-byte binary disable (Run/Run32/StartupFolder)
+        target: "HKCU:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run"
+        params:
+          type: startup-approved
+          value_name: "SuspiciousApp"
+      - action: disable-persistence        # Packaged app StartupTask (sets State=1 DisabledByUser)
+        target: "Contoso.SuspiciousApp_8wekyb3d8bbwe\\ContosoStartupTask"
+        params:
+          type: packaged-app
+      - action: disable-persistence        # Reversible WMI disable (exports binding state, keeps Filter/Consumer)
+        target: "EvilWmiConsumer"
+        params:
+          type: wmi-subscription
+          backup_path: "C:\\ProgramData\\DetectionTools\\AutorunsDisabled\\wmi-subscriptions.json"
+      - action: disable-persistence        # Unloaded user hive (NTUSER.DAT) via temporary HKU mount
+        target: "HKCU:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run"
+        params:
+          type: registry-value
+          value_name: "OfflineBackdoor"
+          user_profile: "C:\\Users\\bob"
       - action: disable-scheduled-task
         target: "\\Microsoft\\Windows\\Maintenance\\SuspiciousTask"
-      - action: disable-service
+      - action: disable-service            # Saves original Start type in AutorunsDisabled DWORD
         target: "MaliciousService"
         params:
           stop: "true"
+
+      # Reversible Autoruns-style enable / restore (reverses disable-persistence)
+      - action: enable-persistence
+        target: "HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run"
+        params:
+          type: registry-value
+          value_name: "SuspiciousUpdater"
+      - action: enable-persistence
+        target: "C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\StartUp\\evil.lnk"
+        params:
+          type: startup-file
+      - action: enable-persistence
+        target: "HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon"
+        params:
+          type: registry-token
+          value_name: "Userinit"
+          token: "C:\\Windows\\Temp\\evil.exe"
+          delimiter: ","
+      - action: enable-persistence         # Restores StartupApproved 12-byte enabled flag (02 00 00 00 ...)
+        target: "HKCU:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run"
+        params:
+          type: startup-approved
+          value_name: "SuspiciousApp"
+      - action: enable-persistence         # Restores packaged app StartupTask (sets State=2 Enabled)
+        target: "Contoso.SuspiciousApp_8wekyb3d8bbwe\\ContosoStartupTask"
+        params:
+          type: packaged-app
+      - action: enable-persistence         # Re-creates WMI __FilterToConsumerBinding from saved backup
+        target: "EvilWmiConsumer"
+        params:
+          type: wmi-subscription
+          backup_path: "C:\\ProgramData\\DetectionTools\\AutorunsDisabled\\wmi-subscriptions.json"
+      - action: enable-persistence         # Restores saved service Start type (or accepts params.start_type)
+        target: "MaliciousService"
+        params:
+          type: service
+      - action: enable-persistence
+        target: "\\Microsoft\\Windows\\Maintenance\\SuspiciousTask"
+        params:
+          type: scheduled-task
 
       # Permanent persistence removal (captures pre-state in JSONL audit log)
       - action: delete-service
