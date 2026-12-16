@@ -14,7 +14,7 @@
 # The 'username' hint pre-fills the credential prompt.
 credentials:
   domain-admin:
-    username: admin@domain.mil
+    username: admin@example.local
   local-admin:
     username: Administrator
   linux-root:
@@ -30,7 +30,7 @@ variables:
 hosts:
 
   # ---------- Windows host: kill malicious process + quarantine malware ----------
-  - host: workstation1.domain.mil
+  - host: workstation1.example.local
     credential: domain-admin
     platform: windows
     actions:
@@ -48,7 +48,7 @@ hosts:
           local_dir: ".\\collected"
 
   # ---------- Windows DC: disable compromised accounts + rotate passwords ----------
-  - host: dc01.domain.mil
+  - host: dc01.example.local
     credential: domain-admin
     platform: windows
     actions:
@@ -60,7 +60,7 @@ hosts:
         target: compromised.user
 
   # ---------- Windows host: harden security posture ----------
-  - host: server01.domain.mil
+  - host: server01.example.local
     credential: domain-admin
     platform: windows
     actions:
@@ -86,7 +86,7 @@ hosts:
           type: DWord
 
   # ---------- Windows host: firewall + isolation ----------
-  - host: infected-host.domain.mil
+  - host: infected-host.example.local
     credential: domain-admin
     platform: windows
     actions:
@@ -98,7 +98,7 @@ hosts:
         target: "10.0.0.0/24"             # Management subnet
 
   # ---------- Windows host: persistence removal ----------
-  - host: workstation2.domain.mil
+  - host: workstation2.example.local
     credential: domain-admin
     platform: windows
     actions:
@@ -116,7 +116,7 @@ hosts:
         target: "C:\\Windows\\Temp\\payload.exe"
 
   # ---------- Linux host: response actions ----------
-  - host: webserver.domain.mil
+  - host: webserver.example.local
     credential: linux-root
     platform: linux
     actions:

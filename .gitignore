@@ -6,4 +6,5 @@ inventory.yml
 *.csv
 *.zip
 *.err
+*.log
 

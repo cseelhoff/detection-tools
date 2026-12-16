@@ -5,7 +5,7 @@ Handles password authentication non-interactively.
 
 Usage:
     python ssh-collect.py <host> <user> <password> <collector_script> <output_file>
-    python ssh-collect.py 10.10.11.32 root Admin1Admin1 linux-collector.py system-info_10.10.11.32.json
+    python ssh-collect.py 198.51.100.10 root CHANGE_ME linux-collector.py system-info_198.51.100.10.json
 
 Can also use SSH key:
     python ssh-collect.py <host> <user> KEY:<key_path> <collector_script> <output_file>

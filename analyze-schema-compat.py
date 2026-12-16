@@ -2,8 +2,8 @@
 """Analyze schema compatibility between Windows and Linux snapshot data."""
 import json
 
-w = json.load(open('system-info_CPT-HOFF.json', encoding='utf-8-sig'))
-l = json.load(open('system-info_10.10.11.32.json'))
+w = json.load(open('system-info_192.0.2.10.json', encoding='utf-8-sig'))
+l = json.load(open('system-info_198.51.100.10.json'))
 tables = json.load(open('table_definitions.json'))
 
 print('TABLE COMPATIBILITY ANALYSIS')

@@ -1,54 +1,19 @@
 host,creds,action,target,result
-mda-dc2.mda.mil,mda creds,Disable-DomainUser,randy.benitez.yvqer,failed
-mda-dc2.mda.mil,mda creds,Disable-DomainUser,randy.benitez.sgynu ,failed
-mda-dc2.mda.mil,mda creds,Disable-DomainUser,randy.benitez.ezmpg ,failed
-mda-dc2.mda.mil,mda creds,Disable-DomainUser,randy.benitez.uytio ,failed
-mda-dc2.mda.mil,mda creds,Disable-DomainUser,randy.benitez.tscfi ,failed
-mda-dc2.mda.mil,mda creds,Disable-DomainUser,randy.benitez.chNbse,failed
-mda-dc2.mda.mil,mda creds,Disable-DomainUser,terry.todd.dncsy,failed
-mda-dc2.mda.mil,mda creds,Disable-DomainUser,Terry.Todd.dncsy,failed
-mda-dc2.mda.mil,mda creds,Disable-DomainUser,Cornelius.Faulkner,failed
-mda-dc2.mda.mil,mda creds,Disable-DomainUser,Denise.Arias,failed
-mda-dc2.mda.mil,mda creds,Disable-DomainUser,Gayle.Blanchard,failed
-mda-dc2.mda.mil,mda creds,Disable-DomainUser,irving.schneider,
-mda-dc2.mda.mil,mda creds,Disable-DomainUser,Jeffry.Powell,failed
-mda-dc2.mda.mil,mda creds,Disable-DomainUser,Melba.Schwartz,failed
-mda-dc2.mda.mil,mda creds,Disable-DomainUser,tanner.ayers,
-mda-dc2.mda.mil,mda creds,Disable-DomainUser,terry.todd.dncsy,failed
-mda-dc2.mda.mil,mda creds,Disable-DomainUser,Wyatt.Johnson,failed
-mda-sql.mda.mil,mda creds,Stop-ProcessForce,C:\windows\System32\WindowsPowerShell\v1.0\powershell.exe,failed
-mda-sql.mda.mil,mda creds,Stop-ProcessForce,C:\windows\system32\cmd.exe,failed
-pao-dc2.pao.mil,pao creds,Disable-DomainUser,Cornelius.Faulkner,
-pao-dc2.pao.mil,pao creds,Remove-File,C:\FileShare\C0peN0te.bat,
-pao-dc2.pao.mil,pao creds,Disable-DomainUser,randy.benitez.yvqer ,failed
-pao-dc2.pao.mil,pao creds,Disable-DomainUser,randy.benitez.sgynu ,failed
-pao-dc2.pao.mil,pao creds,Disable-DomainUser,randy.benitez.ezmpg ,failed
-pao-dc2.pao.mil,pao creds,Disable-DomainUser,randy.benitez.uytio ,failed
-pao-dc2.pao.mil,pao creds,Disable-DomainUser,randy.benitez.tscfi ,failed
-pao-dc2.pao.mil,pao creds,Disable-DomainUser,randy.benitez.chNbse,failed
-pao-dc2.pao.mil,pao creds,Disable-DomainUser,terry.todd.dncsy,failed
-pao-dc2.pao.mil,pao creds,Remove-File,C:\Windows\system32\certsrv.exe,
-pao-dc2.pao.mil,pao creds,Disable-DomainUser,Terry.Todd,
-pao-dc2.pao.mil,pao creds,Disable-DomainUser,Cornelius.Faulkner,
-pao-dc2.pao.mil,pao creds,Disable-DomainUser,Denise.Arias,
-pao-dc2.pao.mil,pao creds,Disable-DomainUser,Gayle.Blanchard,
-pao-dc2.pao.mil,pao creds,Disable-DomainUser,irving.schneider,failed
-pao-dc2.pao.mil,pao creds,Disable-DomainUser,Jeffry.Powell,
-pao-dc2.pao.mil,pao creds,Disable-DomainUser,Melba.Schwartz,
-pao-dc2.pao.mil,pao creds,Disable-DomainUser,tanner.ayers,
-pao-dc2.pao.mil,pao creds,Disable-DomainUser,terry.todd,
-pao-dc2.pao.mil,pao creds,Disable-DomainUser,Wyatt.Johnson,
-pao-shrpt.pao.mil,pao creds,Remove-File,\\42.0.2.4\Share\S1_Invoice.doc,
-pao-sql.pao.mil,pao creds,Stop-ProcessForce,564,failed
-pao-sql.pao.mil,pao creds,Stop-ProcessForce,4060,
-pao-sql.pao.mil,pao creds,Stop-ProcessForce,304,
-pao-sql.pao.mil,pao creds,Stop-ProcessForce,540,
-pao-sql.pao.mil,pao creds,Stop-ProcessForce,9424,
-pao-sql.pao.mil,pao creds,Stop-ProcessForce,3844,
-pao-sql.pao.mil,pao creds,Stop-ProcessForce,872,
-pao-sql.pao.mil,pao creds,Remove-File,C:\Windows\zjiusvPx.exe,
-pao-sql.pao.mil,pao creds,Remove-File,C:\Windows\TYcvPEtg.exe,
-pao-sql.pao.mil,pao creds,Remove-File,C:\Windows\eTSjHZcA.exe,
-pao-sql.pao.mil,pao creds,Remove-File,C:\Windows\xYjJNGYP.exe,failed
-pao-sql.pao.mil,pao creds,Remove-File,c:\windows\zjiusvpx.exe,
-pao-sql.pao.mil,pao creds,Remove-File,c:\windows\system32\comhost.exe,failed
+dc01.corp.example.local,corp creds,Disable-DomainUser,alice.smith.adm01,failed
+dc01.corp.example.local,corp creds,Disable-DomainUser,alice.smith.adm02,failed
+dc01.corp.example.local,corp creds,Disable-DomainUser,bob.jones,
+dc01.corp.example.local,corp creds,Disable-DomainUser,carol.chen,failed
+dc01.corp.example.local,corp creds,Disable-DomainUser,dave.miller,
+sql01.corp.example.local,corp creds,Stop-ProcessForce,C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe,failed
+sql01.corp.example.local,corp creds,Stop-ProcessForce,C:\Windows\System32\cmd.exe,failed
+dc02.lab.example.local,lab creds,Disable-DomainUser,eve.patel,
+dc02.lab.example.local,lab creds,Disable-DomainUser,frank.garcia,failed
+dc02.lab.example.local,lab creds,Disable-LocalUser,temp.localadmin,
+dc02.lab.example.local,lab creds,Remove-File,C:\FileShare\suspicious_script.bat,
+dc02.lab.example.local,lab creds,Remove-File,C:\Windows\System32\example_artifact.exe,
+app01.lab.example.local,lab creds,Remove-File,\\192.0.2.15\Share\Sample_Invoice.doc,
+sql02.lab.example.local,lab creds,Stop-ProcessForce,1234,failed
+sql02.lab.example.local,lab creds,Stop-ProcessForce,4060,
+sql02.lab.example.local,lab creds,Stop-ProcessForce,2840,
+sql02.lab.example.local,lab creds,Remove-File,C:\Windows\Temp\sample_payload1.exe,
+sql02.lab.example.local,lab creds,Remove-File,C:\Windows\Temp\sample_payload2.exe,failed

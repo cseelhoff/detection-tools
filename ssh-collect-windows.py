@@ -5,7 +5,7 @@ Uploads the collector script, executes it, and downloads the JSON result.
 
 Usage:
     python ssh-collect-windows.py <host> <user> <password> <collector_script> <output_file>
-    python ssh-collect-windows.py 172.17.192.126 localadmin "Pass123" windows-collector.ps1 system-info_172.17.192.126.json
+    python ssh-collect-windows.py 192.0.2.10 localadmin "CHANGE_ME" windows-collector.ps1 system-info_192.0.2.10.json
 """
 import sys
 import os

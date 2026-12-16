@@ -3,7 +3,7 @@
 # Uses explicit credentials + DirectorySearcher
 # =============================================
 
-$DC = "172.17.2.6"   # Your domain controller IP or hostname
+$DC = "192.0.2.10"   # Your domain controller IP or hostname
 
 # Get credentials once
 $creds = Get-Credential -Message "Enter domain credentials"

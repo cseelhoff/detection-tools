@@ -55,11 +55,11 @@ $body = @{
 # Build headers
 $headers = @{
     "Content-Type" = "application/json"
-    "session" = "token-67cdbb3c0a233b733c60f6c2aeac9b8a6b9bee83dc4bfbd3adfcae774f"
+    "session" = "token-CHANGE_ME"
 }
 
 # API endpoint (Tanium REST API v2)
-$uri = "https://ls26bt10-api.cloud.tanium.com/api/v2/actions"
+$uri = "https://tanium-api.example.com/api/v2/actions"
 
 Write-Host "Deploying action to $TargetHost..." -ForegroundColor Cyan
 
@@ -78,7 +78,7 @@ $questionBody = @{
     query_text = $QuestionText
 } | ConvertTo-Json
 
-$questionUri = "https://ls26bt10-api.cloud.tanium.com/api/v2/questions"
+$questionUri = "https://tanium-api.example.com/api/v2/questions"
 $questionResponse = Invoke-RestMethod -Uri $questionUri -Method Post -Headers $headers -Body $questionBody
 $newQuestionId = $questionResponse.data.id
 
@@ -86,7 +86,7 @@ Write-Host "Question issued (ID: $newQuestionId). Waiting for logs..." -Foregrou
 
 # 2. Poll for results (Wait a few seconds for endpoints to respond)
 Start-Sleep -Seconds 5
-$resultsUri = "https://ls26bt10-api.cloud.tanium.com/api/v2/result_data/question/$newQuestionId"
+$resultsUri = "https://tanium-api.example.com/api/v2/result_data/question/$newQuestionId"
 $resultsResponse = Invoke-RestMethod -Uri $resultsUri -Method Get -Headers $headers
 # $resultsResponse.data.result_sets.rows.data
 $logText = $resultsResponse.data.result_sets.rows.data.text | Where-Object { $_ -match '^\d{3}\|' }

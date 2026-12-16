@@ -197,9 +197,9 @@ The toolkit uses a **YAML inventory file** that replaces the old `targetHosts.tx
 Just list hostnames in `targetHosts.txt` and run. You'll be prompted for credentials:
 
 ```
-dc01.domain.mil
-web01.domain.mil
-dbserver.domain.mil
+dc01.example.local
+web01.example.local
+dbserver.example.local
 ```
 
 When hosts have no stored credentials, the toolkit asks:
@@ -208,9 +208,9 @@ When hosts have no stored credentials, the toolkit asks:
   ┌─────────────────────────────────────────────────┐
   │  Credentials needed for 3 host(s)               │
   └─────────────────────────────────────────────────┘
-    - dc01.domain.mil
-    - web01.domain.mil
-    - dbserver.domain.mil
+    - dc01.example.local
+    - web01.example.local
+    - dbserver.example.local
 
   Options:
     [1] Enter ONE set of credentials for ALL 3 hosts
@@ -241,7 +241,7 @@ Create `inventory.yml` for multi-credential environments:
 credentials:
   domain-admin:
     type: winrm
-    username: admin@domain.mil
+    username: admin@example.local
     password: MyPassword123
   linux-root-key:
     type: ssh-key
@@ -261,16 +261,16 @@ groups:
     platform: linux
 
 hosts:
-  dc01.domain.mil:
+  dc01.example.local:
     group: windows-servers
-  web01.domain.mil:
+  web01.example.local:
     group: windows-servers
-  dbserver.domain.mil:
+  dbserver.example.local:
     group: linux-servers
-  appserver.domain.mil:
+  appserver.example.local:
     group: linux-servers
     credential: linux-svc          # override group default
-  newhost.domain.mil:
+  newhost.example.local:
     platform: linux                # no credential — prompts at runtime
 ```
 
@@ -417,7 +417,7 @@ Or run the **offline security analyzer** (PEASS-ng-style) directly against snaps
 python analyze-snapshots.py
 
 # Analyze a specific host
-python analyze-snapshots.py system-info_host1.domain.mil.json
+python analyze-snapshots.py system-info_host1.example.local.json
 
 # Disable colors (for logging/piping)
 python analyze-snapshots.py --no-color

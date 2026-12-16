@@ -49,11 +49,11 @@ $body = @{
 # Build headers
 $headers = @{
     "Content-Type" = "application/json"
-    "session" = "token-67cdbb3c0a233b733c60f6c2aeac9b8a6b9bee83dc4bfbd3adfcae774f"
+    "session" = "token-CHANGE_ME"
 }
 
 # API endpoint (Tanium REST API v2)
-$uri = "https://ls26bt10-api.cloud.tanium.com/api/v2/actions"
+$uri = "https://tanium-api.example.com/api/v2/actions"
 
 Write-Host "Deploying action to $TargetHost..." -ForegroundColor Cyan
 

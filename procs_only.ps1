@@ -1,4 +1,4 @@
-$targetHost = 'mda-s6-4.mda.mil'
+$targetHost = 'workstation01.example.local'
 $session = New-PSSession -ComputerName $targetHost -Credential $creds
 if (!$session) {
     Write-Error "Failed to create a session to $targetHost`n"

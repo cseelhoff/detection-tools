@@ -19,7 +19,7 @@
 credentials:
   domain-admin:
     type: winrm
-    username: admin@domain.mil
+    username: admin@example.local
     password: CHANGE_ME
   linux-root-key:
     type: ssh-key
@@ -43,17 +43,17 @@ groups:
 # Host list — each host specifies a group OR explicit credential + platform.
 # Hosts without a credential will prompt interactively at runtime.
 hosts:
-  dc01.domain.mil:
+  dc01.example.local:
     group: windows-servers
-  web01.domain.mil:
+  web01.example.local:
     group: windows-servers
-  fileserver.domain.mil:
+  fileserver.example.local:
     group: windows-servers
     credential: domain-admin       # explicit override (same as group here)
-  dbserver.domain.mil:
+  dbserver.example.local:
     group: linux-servers
-  appserver.domain.mil:
+  appserver.example.local:
     group: linux-servers
     credential: linux-svc          # different cred than the group default
-  newhost.domain.mil:
+  newhost.example.local:
     platform: linux                # no credential — will prompt at runtime
